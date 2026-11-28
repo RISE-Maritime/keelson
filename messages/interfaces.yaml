@@ -35,4 +35,5 @@ vehicle_mission/v1:           keelson.interfaces.vehicle_mission.VehicleMission
 vehicle_navigation/v1:        keelson.interfaces.vehicle_navigation.VehicleNavigation
 vehicle_param/v1:             keelson.interfaces.vehicle_param.VehicleParam
 vehicle_simulator_control/v1: keelson.interfaces.vehicle_simulator_control.VehicleSimulatorControl
+vhf_radio/v1:                 keelson.interfaces.vhf_radio.VhfRadio
 whep_proxy/v1:                keelson.interfaces.whep_proxy.WHEPProxy

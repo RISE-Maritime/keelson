@@ -17,6 +17,7 @@
 interfaces:
   alarm_ack/v1:                         {since: 0.6.0, issue: 297}
   route_planner/v1:                     {since: 0.6.0, issue: 187}
+  vhf_radio/v1:                         {since: 0.6.0, issue: 477}
 
 # A single procedure of an interface that is not itself provisional:
 # {interface}/{version}/{procedure}
@@ -25,3 +26,5 @@ procedures: {}
 subjects:
   route_edit_request:                   {since: 0.6.0, issue: 293}
   route_signature:                      {since: 0.6.0, issue: 293}
+  vhf_event:                            {since: 0.6.0, issue: 477}
+  vhf_radio_state:                      {since: 0.6.0, issue: 477}

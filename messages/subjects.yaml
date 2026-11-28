@@ -375,6 +375,13 @@ network_interface_up:                   keelson.TimestampedBool
 container_status:                       keelson.ContainerHostStatus  # on change + heartbeat
 container_stats:                        keelson.ContainerHostStats   # fixed-rate utilisation, opt-in
 
+# Marine VHF radiotelephone. ONE KEY PER RADIO: the entity is the station it is
+# fitted to, the source_id is the radio (vhf_1). The radio confirms its own state;
+# a client shows it, never its request. See messages/payloads/VhfRadioState.proto,
+# VhfEvent.proto and protocols/vhf_radio.yaml.
+vhf_radio_state:                        keelson.VhfRadioState  # on change + heartbeat
+vhf_event:                              keelson.VhfEvent       # append-only: key-ups, channel changes, refusals
+
 radio_channel_ppm_pct:                  keelson.TimestampedFloat
 
 # Cellular / data-link radio quality. Reported per link by the modem or router; use
