@@ -198,6 +198,10 @@ subjects:
   route_status: elevated
   route_execution: elevated
   navigation_state: elevated
+  # A radio's confirmed state is what an operator's TX lamp reads: a lost
+  # sample is a lamp that lies until the next heartbeat. Low-rate (on change
+  # plus 1 Hz), so reliable at DATA_HIGH costs nothing.
+  vhf_radio_state: elevated
   encounter: elevated
   navigation_advice: elevated
   advice_disposition: elevated
@@ -262,6 +266,10 @@ subjects:
   # on `no_drop`: back-pressure is the price of something blocking on delivery,
   # and nothing blocks on this.
   scenario_event: background
+  # A radio's log: every key-up, channel change and refusal. Same class as the
+  # audit streams above: it must arrive, a reader of the recording needs it,
+  # and nothing waits on it — the live view reads vhf_radio_state.
+  vhf_event: background
 
   # The checklist run snapshot: republished every 30 s per active run into a
   # durable store, and read by a late joiner as a query against that store
