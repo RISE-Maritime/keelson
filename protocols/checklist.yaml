@@ -1,45 +1,20 @@
 # Protocol specification — see docs/protocol-specification.md §8.
 # Source of truth for docs/protocols/checklist.md (generated).
 #
-# Moved here from protocol-specification.md §7.1–7.4 (#294). The prose of
-# purpose, key_notes and not_solved, and the merge rules among the invariants,
-# are that text as it stood, carried over verbatim. #204 (one checklist_state
-# key per writer) was applied afterwards: see the key notes, *One key per
-# writer* and *Migration*.
+# Moved here from protocol-specification.md §7.1–7.4 (#294).
 
 name: checklist
 title: Collaborative checklist
-status: as-built
+status: proposed
 
 purpose: |
-  `checklist_state` is a **last-writer-wins key with more than one writer.** Every
-  station holding an active run republishes a full snapshot of it every 30 s, and
-  the router keeps the last one. That is not a defect to be fixed by tightening
-  the payload — it is the shape of the problem, because the alternative is a lease
-  and a failover story for a document that operators must be able to work offline
-  from.
+  Stations collaborate on a checklist by merging snapshots field by field.
+  Each station writes `checklist_state/{roc_site}/{run_id}` under its own
+  site. Storage keeps one snapshot per station and run, so a late joiner
+  folds all snapshots for a run to recover the shared state.
 
-  What makes it correct is that every field of a snapshot merges by a rule that is
-  independent of arrival order. Those rules are the protocol. Until now they lived
-  only in `.proto` comments, which meant a third implementation could be written,
-  pass every test it had, and quietly destroy the other two stations' data on its
-  first publish. This section makes them normative, and
-  `sdks/python/tests/test_checklist.py` holds the schema half of them to the code.
-
-  Note what is *not* claimed: this is convergence under a fixed set of merge
-  rules, not a general CRDT. It converges because each rule below is either a
-  min-register, a set union, a lattice join, or — where a value has no order to
-  join on — a precedence fixed in this document. Never a plain assignment, and
-  never a comparison against the receiver's own clock.
-
-  **Since #204, each station writes its own key.** The paragraphs above
-  describe one key with N writers, which is what `checklist_state` was. Storage
-  does not merge, so a late joiner then read one arbitrary station's snapshot,
-  and the rules governed peers but not the bootstrap. Now every station
-  publishes `checklist_state/{roc_site}/{run_id}`, nobody overwrites anybody,
-  and a reader folds every station's stored snapshot of a run through the same
-  rules. They are what make that fold correct: it gives one answer whatever
-  the order and however many writers there are.
+  This layout is proposed during the client migration. Crowsnest already
+  uses the per-station key. Logline still writes the legacy shared key.
 
 roles:
   station:
@@ -72,7 +47,7 @@ keys:
     key: "{producer}/{run_id}"
     shape: instance
     storage: latest
-    rate: every 30 s from each station holding the run, and on change; one per station and run, forever
+    rate: every 30 s for active runs and 300 s for planned runs; also on change and reconnect
   - subject: checklist_evidence
     payload: foxglove.CompressedImage
     key: "{evidence_id}"
@@ -80,7 +55,7 @@ keys:
     shape: slot
     storage: latest
     writer_field: keelson.ChecklistItemEvidence.author_site
-    rate: once per photo; immutable once written, one per photo, forever
+    rate: once per photo; immutable while retained
   - subject: checklist_event
     payload: keelson.ChecklistEvent
     key: "{producer}"
@@ -136,7 +111,7 @@ key_notes: |
 
   This is not optional decoration. `checklist_state` exists **only** so a late
   joiner can bootstrap; with no storage behind it, a station that joins between
-  two 30 s ticks sees nothing, and the failure is silent — it looks exactly like
+  publications sees nothing, and the failure is silent — it looks exactly like
   an empty checklist.
 
   Two deployment mistakes have already cost real debugging time, both silent:
@@ -159,23 +134,15 @@ key_notes: |
 
   **Re-assertion.**
 
-  Storage keeps a key only while somebody keeps writing it: a router restart, a
-  rebuilt storage or a dropped session takes it, and nothing on the bus puts it
-  back unless a client does. So every station **re-asserts its own key** for
-  every live run it holds: a full snapshot on its 30 s tick, and again on
-  reconnect. A run survives a storage loss as long as any station holding it is
-  up.
+  Every station re-asserts its own snapshot for every live run it holds.
+  Crowsnest re-asserts active runs on its 30 s tick and planned runs every
+  300 s. It also re-asserts live runs on reconnect. Run authorship still
+  determines who publishes the final snapshot; it places no restriction
+  on re-asserting live runs. The creator sends another final snapshot if
+  abandonment supersedes a completion.
 
-  Before #204 the stations shared one key, so who re-asserted had to be
-  partitioned (by `created_by_site` in Crowsnest, by `created_by` in Logline) to
-  narrow the set of writers that could hand a late joiner a subset. With one key
-  per writer there is nothing to narrow: a station's snapshot never replaces
-  another's. The partition is retired.
-
-  - **Only the creator publishes the terminal snapshot** — the one that carries
-    `items_snapshot` (§7.2). Every other station heard the end as an event, and
-    its own key keeps its last snapshot, which the fold resolves: a terminal
-    status beats a non-terminal one.
+  Legacy shared-key writers may still partition periodic publication by
+  creator. Readers fold both shapes by the payload's run_id during migration.
 
   **Migration from the shared key.** Deployed clients wrote
   `checklist_state/{run_id}` and bootstrapped from `checklist_state/*`, so the
@@ -200,8 +167,8 @@ actions:
   plan_run:
     by: station
     publish: checklist_state
-    sets: {status: RUN_STATUS_PLANNED, items.status: ITEM_STATUS_PENDING}
-    note: A new run_id. created_by and created_by_site name the creating station. Every item pending.
+    sets: {status: RUN_STATUS_PLANNED}
+    note: A new run_id. created_by and created_by_site name the creating station. An item without a progress entry is pending.
   start_run:
     by: station
     publish: checklist_state
@@ -220,7 +187,7 @@ actions:
   republish_state:
     by: station
     publish: checklist_state
-    note: The full snapshot on the station's own key, on the 30 s tick and on reconnect. This is the re-assertion.
+    note: Full snapshots on the station's own key every 30 s for active runs and 300 s for planned runs, and on reconnect.
   start_item:
     by: station
     publish: checklist_state
@@ -270,21 +237,23 @@ lifecycle:
     payload: keelson.ChecklistState
     states:
       - name: pending
-        field: items.status
-        is: ITEM_STATUS_PENDING
-        default_ok: >-
-          ChecklistState.ItemState.ItemStatus shipped with PENDING = 0 before
-          §8 forbade a default state; renumbering a published enum breaks
-          every client.
+        derived: From an absent progress entry or an explicit legacy ITEM_STATUS_PENDING.
       - {name: in_progress, field: items.status, is: ITEM_STATUS_IN_PROGRESS}
       - {name: completed, field: items.status, is: ITEM_STATUS_COMPLETED}
     transitions:
-      - {to: pending, action: plan_run, note: Every item of a new run.}
       - {from: pending, to: in_progress, action: start_item}
       - {from: in_progress, to: completed, action: complete_item}
       - {from: pending, to: completed, action: complete_item, note: Completed without being started.}
 
 flows:
+  reopen_item:
+    description: >-
+      A station reopens a completed item. The event clears completion time and
+      attribution. An item with a start remains IN_PROGRESS and retains its
+      start time and attribution. An item without a start returns to PENDING.
+    steps:
+      - {action: emit_event, note: "EVENT_TYPE_ITEM_REVERTED (4) and EVENT_TYPE_ITEM_REOPENED (15) express the same act."}
+      - {action: republish_state, note: "A snapshot reflects local progress. Receiving the event is what lets another station reopen its item."}
   open_a_run:
     description: >
       A station opens a run of a procedure; every station holding it then
@@ -294,7 +263,7 @@ flows:
       - {action: emit_event, note: "EVENT_TYPE_RUN_PLANNED, then PROCEDURE_STARTED."}
       - {action: start_run}
       - {action: beat}
-      - {action: republish_state, note: "Every 30 s while the run is live."}
+      - {action: republish_state, note: "Every 30 s while active, every 300 s while planned, and on reconnect."}
 
   two_stations_one_item:
     description: >
@@ -352,7 +321,7 @@ invariants:
   - |-
     **Merge — a later completion of a completed item:** Recorded as a **confirmation**, not applied. It is real information — two operators independently checked the same thing — and it must not overwrite the first.
   - |-
-    **Merge — `ItemState.status`:** Monotone: `PENDING → IN_PROGRESS → COMPLETED`. **An item already COMPLETED MUST NOT be moved back by a snapshot.** Reopening is a deliberate act carried by `EVENT_TYPE_ITEM_REOPENED`, never an inference from state.
+    **Merge — `ItemState.status`:** Monotone: `PENDING → IN_PROGRESS → COMPLETED`. **An item already COMPLETED MUST NOT be moved back by a snapshot.** Reopening is a deliberate act carried by `EVENT_TYPE_ITEM_REVERTED` (4) or `EVENT_TYPE_ITEM_REOPENED` (15). A snapshot cannot reopen a completed item.
   - |-
     **Merge — `ItemState.evidence`:** **Union by `evidence_id`.** Never a replacement. A station that never saw the attaching event republishes an empty list, and a replacing merge erases the photo everywhere at once.
   - |-
@@ -364,7 +333,7 @@ invariants:
   - |-
     **Merge — `ItemState.flagged` / `flag_reason` / `flagged_by` / `flagged_by_site` / `flagged_at`:** **Derived from `flags`, not merged.** A receiver holding a non-empty `flags` computes them from the open flag and ignores whatever a snapshot says; they are authoritative only from a publisher that sends no list. They are a cache for consumers that predate `flags`, kept until the release that deprecates them.
   - |-
-    **Merge — `ChecklistState.status`:** **Terminal beats non-terminal, regardless of timestamps.** `COMPLETED` and `ABANDONED` are absorbing. Without this a station with a fast clock republishes `ACTIVE` over a signed-off run — a safety record that un-completes itself.
+    **Merge — `ChecklistState.status`:** Keep the highest state in `PLANNED → ACTIVE → COMPLETED → ABANDONED` across lifecycle events and snapshots. A stale planning update cannot return an active run to planned. Lower-ranked updates cannot replace the winning terminal decision's time or reason.
   - |-
     **Merge — both terminals at once:** **`ABANDONED` wins.** Two sites genuinely can end one run differently — a supervisor signs it off while an operator stops it — and because both are absorbing, neither yields and the run never converges. The precedence is fixed rather than timed: there is no `abandoned_at` to compare against `completed_at`, and `ChecklistState.timestamp` is the publish tick rather than the moment of the act, so a clock rule here would settle a human decision by whichever station republished last. `ABANDONED` is the side that under-claims. A completed run recorded as abandoned loses a sign-off, which is recoverable and visible; a run somebody deliberately stopped recorded as complete asserts that a procedure was carried out when it was not, which is neither. A safety record must fail toward the smaller claim.
   - |-
@@ -387,10 +356,12 @@ invariants:
     run's state: storage keeps one value per key, not one per run.
   - >-
     **Re-assertion.** Every station republishes its own key in full for every
-    live run it holds, on the 30 s tick and on reconnect. See the key notes.
+    live run it holds. Active runs use the 30 s tick, planned runs use a 300 s
+    interval, and reconnect re-asserts both. See the key notes.
   - >-
-    **Only the creator publishes the terminal snapshot**, the one carrying
-    `items_snapshot`. Every other station heard the end as an event.
+    **The creator publishes the terminal snapshot** with `items_snapshot`,
+    and publishes it again if an abandonment supersedes a completion. Other
+    stations learn the result through events and stored snapshots.
 
 not_solved: |
   - **A replayable event stream.** `checklist_event`'s key ends in
@@ -409,36 +380,18 @@ not_solved: |
     the gap is no longer "the record is incomplete" but "the record is complete
     only where somebody noticed and promoted a field", which is the argument for
     the per-event key rather than a sixth promotion.
-  - **A reopen cannot reach a station that missed the event.** §7.2 makes
-    `ItemState.status` monotone and says reopening is carried by
-    `EVENT_TYPE_ITEM_REOPENED` — but that is an event, `checklist_event` has no
-    router storage (§7.3) and no delivery guarantee, and `ItemState` has no field
-    a snapshot could carry a reopen in. So a station that misses the event holds
-    `COMPLETED` permanently, and §7.2 forbids any later snapshot from correcting
-    it. The rule is not wrong; it is unreachable, and §7.2 states it with a
-    confidence this bullet is here to qualify.
+  - **A station can miss a reopen event.** A receiver that sees either reopen
+    event applies it live. The legacy event key has no router storage, and a
+    snapshot cannot reopen the item for a station that missed the event.
+    Crowsnest emits `ITEM_REVERTED` (4). Support across clients for both
+    spellings is tracked with the multi-client rollout. The per-event key
+    in #426 adds replay of retained events.
 
-    It degrades twice. The re-completion that follows a reopen is then discarded
-    by earliest-completion-wins as a "confirmation", so the two stations also
-    disagree about *when* the item was done — and because a confirmation is a
-    legitimate outcome, neither can tell the disagreement from two operators
-    checking the same thing. Closing it needs something a snapshot can carry: a
-    `reopened_at`, or a generation counter that makes the completion a
-    min-register *per generation* rather than per item. Both are field additions,
-    and the bullet above argues against making those one at a time — this is the
-    clearest case of what that argument costs while it holds.
-
-  - **Unbounded key growth, which is the cost of keying by run.** Keying
-    `checklist_state` by `run_id` fixed runs of one procedure overwriting each
-    other, and the price is that the key set is now unbounded: every run ever
-    started persists, and bootstrap enumerates `.../checklist_state/**`, so a
-    joiner's query grows for the life of the deployment. One key per writer
-    (#204) multiplies it by the number of stations that ever held each run.
-    `checklist_evidence` is the same shape with image bytes behind it. The procedure-keyed design was
-    bounded and wrong; this is unbounded and right, and there is no retention
-    story yet — no expiry, no archive-and-drop, no cap. Recorded as an accepted
-    cost rather than left for the first deployment that notices its bootstrap
-    slowing down.
+  - **Retention policy is deployment-specific.** Evidence bytes are immutable
+    while retained. Crowsnest prunes historical runs older than 90 days or
+    beyond its 200 most recent historical runs, and deletes their referenced
+    evidence and its own snapshot keys. Live runs are exempt. Mixed-client
+    deployments still need a shared expiry or archive policy.
 
   - **Evidence retraction.** `EVENT_TYPE` 14 is reserved for it. Events are
     append-only, so a retraction must be an event rather than a local delete, and
