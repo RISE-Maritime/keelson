@@ -11,7 +11,7 @@ import pathlib
 import argparse
 import shutil
 from queue import Queue, Empty
-from threading import Thread, Event
+from threading import Thread, Event, Lock
 from typing import Dict, Optional, Tuple
 from dataclasses import dataclass, field
 from contextlib import contextmanager
@@ -675,6 +675,15 @@ def _process_sample(
     writer.write_message(channel_id, arrival_ns, enclosed_at, payload)
 
 
+def _parse_exclusion(value: str) -> zenoh.KeyExpr:
+    try:
+        return zenoh.KeyExpr(value)
+    except zenoh.ZError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid Zenoh key expression {value!r}: {exc}"
+        ) from exc
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="keelson2mcap",
@@ -690,6 +699,14 @@ def main() -> None:
         action="append",
         required=True,
         help="Key expressions to subscribe to from the Zenoh session",
+    )
+    parser.add_argument(
+        "-x",
+        "--exclude-key",
+        action="append",
+        type=_parse_exclusion,
+        default=[],
+        help="Zenoh key expression to exclude from recording. Repeat for multiple exclusions.",
     )
 
     parser.add_argument(
@@ -834,6 +851,9 @@ def main() -> None:
 
     setup_logging(level=args.log_level)
 
+    if args.exclude_key:
+        logger.info("Recording exclusions: %s", ", ".join(map(str, args.exclude_key)))
+
     key_warnings, key_hints = key_expression_warnings(args.key)
     for message in key_warnings:
         logger.warning(message)
@@ -929,6 +949,9 @@ def run(session: zenoh.Session, args: argparse.Namespace) -> None:
     queue = Queue()
     enqueue = _enqueue_with_arrival(queue)
     message_counter = Counter()
+    excluded_counter = Counter()
+    excluded_lock = Lock()
+    received_excluded = Event()
     monitor = _TimestampMonitor(
         max_skew_s=args.max_clock_skew_s, max_lag_s=args.max_queue_lag_s
     )
@@ -972,6 +995,22 @@ def run(session: zenoh.Session, args: argparse.Namespace) -> None:
             )
             writer.open()
 
+            def record_sample(
+                arrival_ns: int, sample: zenoh.Sample, queue_size=0
+            ) -> None:
+                # Startup query replies, live samples, and the shutdown drain
+                # share this gate before any MCAP channel or message is written.
+                if any(expr.intersects(sample.key_expr) for expr in args.exclude_key):
+                    if not received_excluded.is_set():
+                        received_excluded.set()
+                    if args.show_frequencies:
+                        with excluded_lock:
+                            excluded_counter[str(sample.key_expr)] += 1
+                    return
+                _process_sample(
+                    writer, arrival_ns, sample, monitor, message_counter, queue_size
+                )
+
             try:
                 while not shutdown.is_requested() and not fatal_stop.is_set():
                     if writer.should_rotate():
@@ -983,14 +1022,7 @@ def run(session: zenoh.Session, args: argparse.Namespace) -> None:
                         continue
 
                     with suppress_exception(Exception, context="recorder"):
-                        _process_sample(
-                            writer,
-                            arrival_ns,
-                            sample,
-                            monitor,
-                            message_counter,
-                            queue.qsize(),
-                        )
+                        record_sample(arrival_ns, sample, queue.qsize())
 
                 if not fatal_stop.is_set():
                     logger.debug("Draining remaining queue items...")
@@ -1000,9 +1032,7 @@ def run(session: zenoh.Session, args: argparse.Namespace) -> None:
                         except Empty:
                             break
                         with suppress_exception(Exception, context="recorder-drain"):
-                            _process_sample(
-                                writer, arrival_ns, sample, monitor, message_counter
-                            )
+                            record_sample(arrival_ns, sample)
                 else:
                     logger.warning("Skipping queue drain because a safeguard triggered")
             finally:
@@ -1041,7 +1071,11 @@ def run(session: zenoh.Session, args: argparse.Namespace) -> None:
 
             if not silence_warned and (now - subscribed_at) >= args.warn_if_silent_s:
                 silence_warned = True
-                if not message_counter and queue.empty():
+                if (
+                    not received_excluded.is_set()
+                    and not message_counter
+                    and queue.empty()
+                ):
                     logger.warning(silence_warning(args.key, args.warn_if_silent_s))
 
             if not args.bypass_safeguards:
@@ -1128,6 +1162,16 @@ def run(session: zenoh.Session, args: argparse.Namespace) -> None:
                     print("\n".join(to_print), file=sys.stderr)
 
                 message_counter.clear()
+                with excluded_lock:
+                    excluded = list(excluded_counter.items())
+                    excluded_counter.clear()
+                if excluded:
+                    print(
+                        f"==== Excluded samples over last {elapsed:.0f} s ====",
+                        file=sys.stderr,
+                    )
+                    for key, count in excluded:
+                        print(f"Key: {key}, Count: {count}", file=sys.stderr)
                 last_freq_display = now
 
             shutdown.wait(timeout=MAIN_LOOP_SLEEP_TIME)
