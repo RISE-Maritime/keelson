@@ -64,11 +64,12 @@ def key_expression_warnings(keys) -> Tuple[list, list]:
     for key in keys:
         chunks = key.split("/")
         if "@v0" not in chunks:
-            suggestion = (
-                "/".join([chunks[0], "@v0", *chunks[1:]])
-                if len(chunks) > 1
-                else f"{key}/@v0/**"
-            )
+            if len(chunks) == 1:
+                suggestion = f"{key}/@v0/**"
+            else:
+                # Legacy keys use {realm}/v0/..., with one chunk for the realm.
+                suffix = chunks[2:] if chunks[1] == "v0" else chunks[1:]
+                suggestion = "/".join([chunks[0], "@v0", *suffix])
             warnings.append(
                 f"key expression '{key}' contains no '@v0' chunk; zenoh wildcards never "
                 "match a chunk starting with '@', so it matches no keelson key and nothing "

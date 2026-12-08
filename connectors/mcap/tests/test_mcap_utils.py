@@ -233,6 +233,13 @@ class TestKeyExpressionWarnings:
         assert "'rise/**'" in warnings[0]
         assert "did you mean 'rise/@v0/**'" in warnings[0]
 
+    def test_a_legacy_expression_replaces_the_version_chunk(self):
+        warnings, _ = keelson2mcap.key_expression_warnings(
+            ["rise/v0/my_vessel/pubsub/**"]
+        )
+        assert len(warnings) == 1
+        assert "did you mean 'rise/@v0/my_vessel/pubsub/**'" in warnings[0]
+
     @pytest.mark.parametrize(
         "key",
         ["rise/@v0/**", "**/@v0/**", "rise/@v0/my_vessel/pubsub/**/@target/**"],
