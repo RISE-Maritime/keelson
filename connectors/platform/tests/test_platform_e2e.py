@@ -358,8 +358,9 @@ def _record_platform(
 
 
 @pytest.mark.e2e
+@pytest.mark.parametrize("heading", [None, 123.25])
 def test_a_sensor_station_publishes_its_surveyed_position(
-    connector_process_factory, temp_dir: Path, zenoh_endpoints
+    connector_process_factory, temp_dir: Path, zenoh_endpoints, heading
 ):
     """#285: the position goes out as a LocationFix on the platform's own
     source_id, at the configured lat/lon, naming the root of the transform tree,
@@ -367,8 +368,14 @@ def test_a_sensor_station_publishes_its_surveyed_position(
     from keelson.payloads.foxglove.LocationFix_pb2 import LocationFix
     from keelson.payloads.Primitives_pb2 import TimestampedFloat
 
-    config_path = _PLATFORM_DIR / "example-config-sensor-station.json"
-    position = json.loads(config_path.read_text())["position"]
+    config = json.loads(
+        (_PLATFORM_DIR / "example-config-sensor-station.json").read_text()
+    )
+    position = config["position"]
+    if heading is not None:
+        position["heading_deg"] = heading
+    config_path = temp_dir / "sensor-station.json"
+    config_path.write_text(json.dumps(config))
 
     messages = _record_platform(
         connector_process_factory,
@@ -384,13 +391,23 @@ def test_a_sensor_station_publishes_its_surveyed_position(
     fix = LocationFix.FromString(messages[key][-1])
     assert fix.latitude == pytest.approx(position["latitude_deg"])
     assert fix.longitude == pytest.approx(position["longitude_deg"])
-    # The link to the transform tree. Without it the station's sensors render
-    # unrotated, which looks like data rather than like an error.
     assert fix.frame_id == "storakrabban/base_link"
     assert fix.position_covariance_type == LocationFix.APPROXIMATED
     assert len(fix.position_covariance) == 9
 
     prefix = "test-realm/@v0/storakrabban/pubsub/"
+    heading_key = prefix + "heading_true_north_deg/platform"
+    if heading is None:
+        assert heading_key not in messages
+    else:
+        recorded = [TimestampedFloat.FromString(data) for data in messages[heading_key]]
+        fix_times = {
+            LocationFix.FromString(data).timestamp.ToNanoseconds()
+            for data in messages[key]
+        }
+        assert len(recorded) >= 2
+        assert all(sample.value == pytest.approx(heading) for sample in recorded)
+        assert any(sample.timestamp.ToNanoseconds() in fix_times for sample in recorded)
     horizontal = TimestampedFloat.FromString(
         messages[prefix + "location_fix_accuracy_horizontal_m/platform"][-1]
     )

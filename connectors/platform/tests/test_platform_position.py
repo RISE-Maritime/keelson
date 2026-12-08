@@ -3,8 +3,15 @@
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
+from jsonschema import ValidationError
+
+from keelson import uncover
+from keelson.payloads.Primitives_pb2 import TimestampedFloat
+from keelson.payloads.foxglove.LocationFix_pb2 import LocationFix
 
 BIN = Path(__file__).resolve().parents[1] / "bin" / "platform-geometry2keelson.py"
 
@@ -180,3 +187,95 @@ def test_set_config_reports_a_frame_id_outside_the_tree(connector, monkeypatch, 
     with caplog.at_level("WARNING", logger="platform-geometry"):
         connector.set_config(config)
     assert any("mast/typo_link" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "heading", [-1, 360, 361, float("inf"), float("nan"), None, "90"]
+)
+def test_invalid_heading_does_not_replace_config(connector, monkeypatch, heading):
+    original = {"position": dict(_POSITION)}
+    monkeypatch.setattr(connector, "_config", {})
+    connector.set_config(original)
+    with pytest.raises(ValidationError):
+        connector.set_config({"position": {**_POSITION, "heading_deg": heading}})
+    assert connector.get_config() == original
+
+
+def test_surveyed_heading_follows_config_and_liveliness(connector, monkeypatch):
+    session = MagicMock()
+    tokens = {}
+
+    def declare_token(key):
+        token = MagicMock()
+        tokens[str(key)] = token
+        return token
+
+    session.liveliness.return_value.declare_token.side_effect = declare_token
+    manager = connector.PubsubSubjectLivelinessManager(
+        session, "rise", "mast", "platform/survey"
+    )
+    monkeypatch.setattr(connector, "_config", {})
+    monkeypatch.setattr(connector, "_subject_manager", manager)
+    monkeypatch.setattr(connector, "_entity_id", "mast")
+    monkeypatch.setattr(connector, "put", put := MagicMock())
+
+    shutdown = MagicMock()
+    shutdown.__enter__.return_value = shutdown
+    shutdown.is_requested.side_effect = [False] * 5 + [True]
+    monkeypatch.setattr(connector, "GracefulShutdown", lambda: shutdown)
+
+    config = {
+        "platform_type": "sensor_station",
+        "position": {**_POSITION, "frame_id": "mast/base_link"},
+    }
+    connector.set_config(config)
+    assert "heading_true_north_deg" not in manager.subjects()
+
+    updates = iter([0, 123.25, 359.999999, None])
+    token_key = "rise/@v0/mast/pubsub/heading_true_north_deg/platform/survey"
+
+    def reload_config(_interval):
+        try:
+            heading = next(updates)
+        except StopIteration:
+            return
+        if heading is None:
+            connector.set_config(config)
+            assert "heading_true_north_deg" not in manager.subjects()
+        else:
+            connector.set_config(
+                {**config, "position": {**config["position"], "heading_deg": heading}}
+            )
+            assert "heading_true_north_deg" in manager.subjects()
+
+    timestamps = iter(range(1, 6))
+    monkeypatch.setattr(
+        connector,
+        "time",
+        SimpleNamespace(time_ns=lambda: next(timestamps), sleep=reload_config),
+    )
+    connector.run(
+        session,
+        SimpleNamespace(
+            realm="rise", entity_id="mast", source_id="platform/survey", interval=10
+        ),
+    )
+
+    fixes = []
+    headings = []
+    for call in put.call_args_list:
+        _, key, envelope = call.args
+        _, stamp, data = uncover(envelope)
+        if key == token_key:
+            heading = TimestampedFloat.FromString(data)
+            assert heading.timestamp.ToNanoseconds() == stamp
+            headings.append((stamp, heading.value))
+        else:
+            assert key == "rise/@v0/mast/pubsub/location_fix/platform/survey"
+            fix = LocationFix.FromString(data)
+            assert fix.frame_id == "mast/base_link"
+            assert fix.timestamp.ToNanoseconds() == stamp
+            fixes.append(stamp)
+    assert fixes == [1, 2, 3, 4, 5]
+    assert headings == [(2, 0), (3, 123.25), (4, 0)]
+    tokens[token_key].undeclare.assert_called_once_with()

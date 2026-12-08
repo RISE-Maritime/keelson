@@ -88,11 +88,11 @@ The configuration file must conform to the JSON schema defined in [`config-schem
 }
 ```
 
-`frame_id` names the frame whose **origin** sits at that latitude/longitude — this is `foxglove.LocationFix.frame_id` semantics, and it is the mechanism keelson uses to georeference a transform tree. Point it at the root of your `frame_transforms` and everything else hangs off it. Left out, it defaults to that root when the tree has exactly one, and to the entity id otherwise. See `example-config-sensor-station.json`.
+`frame_id` names the frame whose origin sits at the reported latitude and longitude. It defaults to the root of `frame_transforms` when the tree has exactly one, and to the entity ID otherwise. The connector warns at startup and after `set_config` when a non-empty tree contains no matching frame or when a vessel has a static `position`. See the [sensor station example](./example-config-sensor-station.json).
 
-`frame_id` is the part that is easiest to get wrong and hardest to notice. It is the only link from the position to the platform's node in the transform tree, so it is what tells a consumer which way the installation faces. Name a frame that is not in the tree and the sensors still render, just unrotated, as ordinary-looking point clouds pointing the wrong way. The connector therefore logs a warning, at start-up and after every `set_config`, when `frame_id` names no frame in a non-empty `frame_transforms`, and when a `vessel` is given a `position`.
+Set `position.heading_deg` to the surveyed clockwise bearing of that frame's forward axis from true north. Use a value in `[0, 360)`, where `0` is true north. The connector publishes the heading on `heading_true_north_deg` with the same source ID and timestamp as `location_fix`. Together they anchor and orient the frame about the vertical axis. Without a heading, the survey leaves that orientation unknown.
 
-`accuracy_horizontal_m` is **drms** (`sqrt(sigma_E^2 + sigma_N^2)`); it is published on its own subject and also fills `position_covariance` with a per-axis variance of `drms^2 / 2` and `position_covariance_type = APPROXIMATED`. An axis you do not state gets a deliberately wide variance rather than zero, because zero would claim perfect knowledge of the thing that was not surveyed.
+`accuracy_horizontal_m` is horizontal accuracy in metres. The connector publishes it on its own subject and uses it to populate the approximate position covariance.
 
 Omit `position` for a `vessel`: a moving platform's position belongs on the same subject from its GNSS receiver, and a static value here would silently contradict it.
 
@@ -147,7 +147,8 @@ The local coordinate system follows standard maritime and naval architecture con
        ├─ latitude_deg: number (required)
        ├─ longitude_deg: number (required)
        ├─ altitude_m: number (optional)
-       ├─ accuracy_horizontal_m: number (optional, drms)
+       ├─ heading_deg: number (optional, clockwise degrees from true north)
+       ├─ accuracy_horizontal_m: number (optional)
        └─ accuracy_vertical_m: number (optional, one sigma)
 
   frame_transforms: array (optional)
@@ -209,7 +210,8 @@ Configuration changes applied via `set_config` take effect on the next publish i
 | `imo_number` | `TimestampedInt` | IMO number (if configured) |
 | `call_sign` | `TimestampedString` | Radio call sign (if configured) |
 | `location_fix` | `foxglove.LocationFix` | Surveyed position of a fixed installation (if `position` is configured) |
-| `location_fix_accuracy_horizontal_m` | `TimestampedFloat` | Horizontal accuracy as drms (if configured) |
+| `heading_true_north_deg` | `TimestampedFloat` | Surveyed true heading of the frame named by the position fix (if configured) |
+| `location_fix_accuracy_horizontal_m` | `TimestampedFloat` | Horizontal accuracy in metres (if configured) |
 | `location_fix_accuracy_vertical_m` | `TimestampedFloat` | Vertical one-sigma accuracy (if configured) |
 | `configuration_json` | `TimestampedString` | Full configuration JSON, published on startup and after `set_config` |
 

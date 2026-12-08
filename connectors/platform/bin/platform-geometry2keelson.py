@@ -38,6 +38,7 @@ from keelson.scaffolding import (
 )
 
 logger = logging.getLogger("platform-geometry")
+HEADING_SUBJECT = "heading_true_north_deg"
 
 # Variance published for an axis whose accuracy the configuration does not state.
 # (100 m)^2 -- wide enough that no consumer mistakes it for a survey.
@@ -118,9 +119,7 @@ def _transform_tree_roots(config: dict) -> list[str]:
 def _position_frame_id(config: dict, entity_id: str) -> str:
     """The frame whose origin the surveyed position is at.
 
-    This is the only link from the fix to the platform's node in the
-    `frame_transform` tree, and so the only way a consumer learns which way
-    the installation faces. Without it a station's sensors render unrotated.
+    The surveyed heading, when provided, describes the same frame.
     An explicit `position.frame_id` wins; otherwise the tree's root, when it
     has exactly one; otherwise the entity id.
     """
@@ -147,8 +146,7 @@ def _position_warnings(config: dict, entity_id: str) -> list[str]:
     if transforms and frame_id not in frames:
         warnings.append(
             f"position.frame_id {frame_id!r} is not a frame in frame_transforms: "
-            "the position georeferences nothing, and consumers cannot tell which "
-            "way the platform's sensors face"
+            "consumers cannot attach the surveyed position or heading to the tree"
         )
     if config.get("platform_type") == "vessel":
         warnings.append(
@@ -186,6 +184,8 @@ def _pubsub_subjects_for_config(config: dict) -> set:
         subjects.add("frame_transform")
     if position := config.get("position"):
         subjects.add("location_fix")
+        if position.get("heading_deg") is not None:
+            subjects.add(HEADING_SUBJECT)
         if position.get("accuracy_horizontal_m") is not None:
             subjects.add("location_fix_accuracy_horizontal_m")
         if position.get("accuracy_vertical_m") is not None:
@@ -217,12 +217,20 @@ def get_config() -> dict:
         return dict(_config)
 
 
+def _validate_config(config: dict) -> None:
+    validate(config, _load_schema())
+    heading = config.get("position", {}).get("heading_deg")
+    # JSON's Python decoder accepts NaN, which schema range checks can miss.
+    if heading is not None and not 0 <= heading < 360:
+        raise ValidationError("position.heading_deg must be finite and in [0, 360)")
+
+
 def set_config(new_config: dict) -> None:
-    validate(new_config, _load_schema())
+    _validate_config(new_config)
     with _config_lock:
         _config.clear()
         _config.update(new_config)
-    _sync_subject_tokens(new_config)
+        _sync_subject_tokens(new_config)
     _log_position_warnings(new_config, _entity_id)
     logger.info("Configuration updated")
 
@@ -284,6 +292,10 @@ def run(session: zenoh.Session, args: argparse.Namespace):
         args.entity_id,
         "location_fix",
         args.source_id,
+    )
+
+    key_heading = construct_pubsub_key(
+        args.realm, args.entity_id, HEADING_SUBJECT, args.source_id
     )
 
     key_accuracy_horizontal = construct_pubsub_key(
@@ -413,11 +425,8 @@ def run(session: zenoh.Session, args: argparse.Namespace):
                     enclose(payload.SerializeToString(), enclosed_at=timestamp),
                 )
 
-            # The surveyed position of a fixed installation. Published with the
-            # same timestamp as the transforms above, because it is what
-            # georeferences them: `frame_id` names the frame whose ORIGIN is at
-            # this latitude/longitude, which for a platform is normally the root
-            # of `frame_transforms`.
+            # Publish the surveyed position and optional heading of the same
+            # frame in this geometry batch.
             if position := config.get("position"):
                 accuracy_h = position.get("accuracy_horizontal_m")
                 accuracy_v = position.get("accuracy_vertical_m")
@@ -440,6 +449,21 @@ def run(session: zenoh.Session, args: argparse.Namespace):
                     key_location_fix,
                     enclose(payload.SerializeToString(), enclosed_at=timestamp),
                 )
+
+                if (heading := position.get("heading_deg")) is not None:
+                    payload = TimestampedFloat()
+                    payload.timestamp.FromNanoseconds(timestamp)
+                    payload.value = heading
+                    # A bearing just below 360 can round to 360 in the float32 field.
+                    if payload.value == 360:
+                        payload.value = 0
+
+                    logger.debug("Putting to %s", key_heading)
+                    put(
+                        session,
+                        key_heading,
+                        enclose(payload.SerializeToString(), enclosed_at=timestamp),
+                    )
 
                 if accuracy_h is not None:
                     payload = TimestampedFloat()
@@ -502,7 +526,7 @@ if __name__ == "__main__":
     # Load and validate json config file
     try:
         initial_config = json.loads(args.config.read_text(encoding="UTF-8"))
-        validate(initial_config, _load_schema())
+        _validate_config(initial_config)
         _config.update(initial_config)
         _entity_id = args.entity_id
         _log_position_warnings(initial_config, _entity_id)
@@ -569,6 +593,9 @@ if __name__ == "__main__":
             _key_fix = construct_pubsub_key(
                 args.realm, args.entity_id, "location_fix", args.source_id
             )
+            _key_heading = construct_pubsub_key(
+                args.realm, args.entity_id, HEADING_SUBJECT, args.source_id
+            )
             _key_acc_h = construct_pubsub_key(
                 args.realm,
                 args.entity_id,
@@ -615,6 +642,8 @@ if __name__ == "__main__":
                 logger.info("  [pub] %s", _key_imo)
             if _position := _cfg.get("position"):
                 logger.info("  [pub] %s", _key_fix)
+                if _position.get("heading_deg") is not None:
+                    logger.info("  [pub] %s", _key_heading)
                 if _position.get("accuracy_horizontal_m") is not None:
                     logger.info("  [pub] %s", _key_acc_h)
                 if _position.get("accuracy_vertical_m") is not None:
