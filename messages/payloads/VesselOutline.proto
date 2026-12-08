@@ -5,21 +5,19 @@ import "foxglove/Point2.proto";
 
 package keelson;
 
-// A vessel's hull outline in her own body frame: the shape a chart draws her
-// as, published as a static fact beside `length_over_all_m` and
-// `breadth_over_all_m` rather than as a projected polygon. A consumer rotates
-// the ring by her heading and translates it to her position each time it
-// draws her, so the outline stays true while she moves and need only be sent
-// on the slow cadence her length is.
+// One named hull outline, published beside the vessel's static dimensions.
+// The final source_id chunk is the configured name, such as waterline in
+// `.../pubsub/vessel_outline_m/geometry/waterline`.
+// To draw the ring, resolve the position fix to the vessel's Consistent
+// Common Reference Point (CCRP), rotate by heading, and translate to that
+// point. The body-frame geometry stays valid as the vessel moves.
 message VesselOutline {
 
     // When the outline was stated
     google.protobuf.Timestamp timestamp = 1;
 
-    // The ring, in metres, in the vessel's body frame: x out of the bow, y to
-    // starboard. The origin is the point her published position refers to,
-    // so the outline and her position compose without an offset. At least
-    // three points; the ring is implicitly closed (the first point is not
-    // repeated at the end).
+    // The ring in metres relative to the CCRP, with x forward and y to
+    // starboard. At least three distinct finite points. The ring is implicitly
+    // closed, so its first point is omitted at the end.
     repeated foxglove.Point2 points = 2;
 }

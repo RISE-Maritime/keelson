@@ -172,11 +172,32 @@ Configuration changes applied via `set_config` take effect on the next publish i
 | `length_over_all_m` | `TimestampedFloat` | Length over all in meters |
 | `breadth_over_all_m` | `TimestampedFloat` | Breadth over all in meters |
 | `draught_max_m` | `TimestampedFloat` | Maximum draught in meters (if configured) |
+| `vessel_outline_m` | `VesselOutline` | One ring per configured outline name |
 | `frame_transform` | `foxglove.FrameTransform` | One message per configured frame transform |
 | `mmsi_number` | `TimestampedInt` | MMSI number (if configured) |
 | `imo_number` | `TimestampedInt` | IMO number (if configured) |
 | `call_sign` | `TimestampedString` | Radio call sign (if configured) |
 | `configuration_json` | `TimestampedString` | Full configuration JSON, published on startup and after `set_config` |
+
+### Vessel outlines
+
+The platform connector publishes each configured `vessel_outlines` ring at
+the geometry interval on
+`{base_path}/@v0/{entity_id}/pubsub/vessel_outline_m/{producer}/{outline_name}`.
+For example, the `waterline` entry from source `geometry` is published with
+source ID `geometry/waterline`. Names use letters, digits, underscores, dots,
+or hyphens. The subject liveliness token is at the producer prefix and is
+present while at least one outline is configured.
+
+Coordinates are metres relative to the vessel's Consistent Common Reference
+Point (CCRP), with X forward and Y to starboard. Use at least three distinct
+finite points. The configuration accepts open and explicitly closed rings,
+and the connector omits the repeated closing vertex on the wire. Consumers
+resolve each position fix to the CCRP before placing the rotated ring on a
+chart.
+
+Simulators can publish directly using the same contract. Slipway's platform
+export calls the ring from `geometry.outline_m` `complex_max`.
 
 ### Draught and under-keel clearance
 
