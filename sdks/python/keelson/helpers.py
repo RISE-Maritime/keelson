@@ -126,9 +126,8 @@ def enclose_from_lon_lat(
         longitude: The longitude in degrees.
         latitude: The latitude in degrees.
         timestamp: Optional timestamp in nanoseconds. Defaults to current time.
-        frame_id: The sensor frame the fix is measured at -- a
-            ``child_frame_id`` from the platform's ``frame_transforms``, never
-            a datum (protocol specification §2.2.1). Empty when unknown.
+        frame_id: The frame in the platform's ``frame_transforms`` at whose
+            origin the fix was measured (specification §2.2.1). Empty when unknown.
         enclosed_at: Optional envelope time in nanoseconds. Defaults to the wall
             clock. See the module docstring for the two clocks.
 

@@ -330,9 +330,8 @@ def enclose_from_location_fix(
     frame_id: str = "",
     timestamp: Optional[int] = None,
 ) -> bytes:
-    # frame_id is the sensor frame (a child_frame_id from the platform's
-    # frame_transforms), never a datum -- spec §2.2.1 "Where a fix is
-    # measured". Empty when the connector was not told its mount.
+    # Name the measurement frame in frame_transforms. Empty means unknown
+    # (spec §2.2.1, "Where a fix is measured").
     payload = LocationFix()
     payload.timestamp.FromNanoseconds(timestamp or time.time_ns())
     payload.frame_id = frame_id
@@ -941,8 +940,7 @@ def set_location_fix_frames(fused: str = "", gps_raw: str = "") -> None:
 
     ``fused`` is the frame of the unsuffixed GLOBAL_POSITION_INT fix (the
     EKF's body origin), ``gps_raw`` that of ``/gps_raw`` (the antenna).
-    Either may be empty: the fix then says nothing about where it was
-    measured, and a consumer falls back to the platform's stream_mounts."""
+    An empty value indicates an unknown frame."""
     MESSAGE_HANDLERS["GLOBAL_POSITION_INT"] = functools.partial(
         map_global_position_int, frame_id=fused
     )
@@ -1291,8 +1289,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--frame-id",
         default="",
         help=(
-            "Sensor frame of the unsuffixed location_fix (GLOBAL_POSITION_INT, "
-            "the EKF estimate at the body origin): a child_frame_id from the "
+            "Frame of the unsuffixed location_fix (GLOBAL_POSITION_INT, "
+            "the EKF estimate at the body origin): a frame from the "
             "platform's frame_transforms. Empty = unknown."
         ),
     )
