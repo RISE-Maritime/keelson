@@ -1235,6 +1235,9 @@ fixed.
 > **§7.1–7.4 now live in [the checklist protocol](protocols/checklist.md).**
 > The protocol is proposed during the client migration. The headings below
 > keep existing references valid. §7.5 covers watch handover.
+>
+> The proposed `checklist_state/{roc_site}/{run_id}` layout gives each writer
+> its own key. During migration, readers fold both key shapes by run ID.
 
 ### 7.1 Why this section exists
 
