@@ -33,6 +33,7 @@ import keelson
 from keelson.scaffolding import declare_publisher
 
 from . import model
+from .fault_episodes import FaultEpisodes
 from keelson.payloads.ContainerHost_pb2 import (
     ContainerHostStatus,
     ContainerStatusTrigger,
@@ -77,6 +78,7 @@ class ContainerStatusPublisher:
         self._sequence = 0
         self._last_digest: bytes | None = None
         self._last_sent_at = 0.0
+        self._fault_episodes = FaultEpisodes()
 
     # -- lifecycle -------------------------------------------------------
 
@@ -117,14 +119,17 @@ class ContainerStatusPublisher:
     # -- the loop --------------------------------------------------------
 
     def _snapshot(self) -> list:
-        return [
+        snapshots = sorted(self._backend.list(), key=lambda s: s.name)
+        infos = [
             model.build_container_info(
                 s,
                 controllable=self._guard.controllable(s.name, s.id),
                 removable=self._guard.removable(s.name, s.id),
             )
-            for s in sorted(self._backend.list(), key=lambda s: s.name)
+            for s in snapshots
         ]
+        self._fault_episodes.update(snapshots, infos)
+        return infos
 
     @staticmethod
     def _digest(infos: list) -> bytes:
@@ -179,6 +184,7 @@ class ContainerStatusPublisher:
                     self._last_digest = digest
                     self._last_sent_at = now
             except Exception:
+                self._fault_episodes.reset()
                 # Broad on purpose, exactly as the log follower argues: a daemon
                 # restart surfaces as a requests/urllib3 error that is neither
                 # APIError nor DockerException, and no snapshot failure is worth

@@ -1,11 +1,9 @@
-"""Tests for the container-fault acknowledgement (protocol-specification.md §7.4a, #369).
-
-The schema half of §7.4a: the subject is registered and stored-shaped, the occurrence travels in the
-record, an exit code of 0 is distinguishable from no exit code, and every client derives the same
-`fault_id` from the same occurrence (the spec's reference vectors, recomputed here).
-"""
+"""Wire contract and reference vectors for protocols/container_fault_ack.yaml."""
 
 import hashlib
+
+import pytest
+from google.protobuf.timestamp_pb2 import Timestamp
 
 import keelson
 
@@ -13,21 +11,41 @@ from keelson import qos
 from keelson.payloads.ContainerFaultAcknowledgement_pb2 import (
     ContainerFaultAcknowledgement,
 )
-from keelson.payloads.ContainerHost_pb2 import ContainerHealthStatus
+from keelson.payloads.ContainerHost_pb2 import ContainerHealthStatus, ContainerState
+
+
+def canonical_time(value):
+    if value is None:
+        return ""
+    timestamp = Timestamp()
+    timestamp.FromJsonString(value)
+    timestamp.nanos = timestamp.nanos // 1_000_000 * 1_000_000
+    seconds, _, fraction = timestamp.ToJsonString().removesuffix("Z").partition(".")
+    return f"{seconds}.{fraction.ljust(3, '0')}Z"
 
 
 def fault_id(
-    host_entity, host_source, container, health, exit_code, finished_at, restart_count
+    health,
+    exit_code,
+    finished_at,
+    restarts,
+    container_id,
+    state,
+    episode,
+    started_at="2026-11-05T11:00:00.123456789Z",
 ):
-    """§7.4a.2, written out independently of any client."""
     parts = [
-        host_entity,
-        host_source,
-        container,
+        "h",
+        "s",
+        "c",
         ContainerHealthStatus.Name(health),
         "" if exit_code is None else str(exit_code),
-        finished_at or "",
-        str(restart_count),
+        canonical_time(finished_at),
+        str(restarts),
+        container_id,
+        ContainerState.Name(state),
+        canonical_time(started_at),
+        episode,
     ]
     return hashlib.sha256("\n".join(parts).encode("utf-8")).digest()[:16].hex()
 
@@ -60,6 +78,11 @@ def test_the_record_carries_the_occurrence():
         "restart_count",
         "acknowledged",
         "operator_id",
+        "container_id",
+        "container_state",
+        "started_at",
+        "fault_episode_id",
+        "roc_site",
     } <= names
 
 
@@ -77,46 +100,40 @@ def test_an_exit_code_of_zero_is_not_an_absent_one():
     assert decoded.HasField("exit_code") and decoded.exit_code == 0
 
 
-def test_the_spec_reference_vectors():
-    unhealthy = ContainerHealthStatus.Value("CONTAINER_HEALTH_STATUS_UNHEALTHY")
-    assert (
-        fault_id(
-            "slipway-ted-usv-alpha",
-            "container-control",
-            "rutx-modem",
-            unhealthy,
-            143,
-            "2026-11-05T12:00:00.000Z",
-            3,
-        )
-        == "3666e9be238bd3a1f0f06f47091ec2ef"
-    )
-    assert (
-        fault_id(
-            "slipway-ted-usv-alpha",
-            "container-control",
-            "rutx-modem",
-            unhealthy,
-            None,
-            None,
-            0,
-        )
-        == "8c9049a757cb00efda597aa49e67afcc"
-    )
+UNHEALTHY = ContainerHealthStatus.CONTAINER_HEALTH_STATUS_UNHEALTHY
+RUNNING = ContainerState.CONTAINER_STATE_RUNNING
+UNHEALTHY_EPISODE = (UNHEALTHY, None, None, 0, "runtime-a", RUNNING, "episode-a")
+
+
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        (UNHEALTHY_EPISODE, "1095f518ab2256876ab20d80d8a9e827"),
+        (
+            (
+                ContainerHealthStatus.CONTAINER_HEALTH_STATUS_NONE,
+                143,
+                "2026-11-05T12:00:00.999999999Z",
+                3,
+                "runtime-b",
+                ContainerState.CONTAINER_STATE_EXITED,
+                "episode-b",
+            ),
+            "f839a5368196db7b436c4123ebb6954c",
+        ),
+        ((UNHEALTHY, 0, *UNHEALTHY_EPISODE[2:]), "7d73587c1b51bf38e2371562d958d202"),
+    ],
+)
+def test_the_spec_reference_vectors(values, expected):
+    assert fault_id(*values) == expected
 
 
 def test_a_new_occurrence_is_a_new_fault_id():
-    unhealthy = ContainerHealthStatus.Value("CONTAINER_HEALTH_STATUS_UNHEALTHY")
-    base = ("h", "s", "c", unhealthy, 143, "2026-11-05T12:00:00.000Z", 3)
-    seen = {fault_id(*base)}
-    for i, changed in [(4, 255), (5, "2026-11-05T13:00:00.000Z"), (6, 4)]:
-        variant = list(base)
-        variant[i] = changed
-        seen.add(fault_id(*variant))
-    assert len(seen) == 4
-    # exit code 0 and no exit code are different occurrences
-    assert fault_id("h", "s", "c", unhealthy, 0, None, 0) != fault_id(
-        "h", "s", "c", unhealthy, None, None, 0
+    original = fault_id(*UNHEALTHY_EPISODE)
+    assert fault_id(*UNHEALTHY_EPISODE[:-1], "episode-b") != original
+    assert (
+        fault_id(*UNHEALTHY_EPISODE[:4], "runtime-b", *UNHEALTHY_EPISODE[5:])
+        != original
     )
 
 

@@ -1,0 +1,102 @@
+# Protocol specification — see docs/protocol-specification.md §8.
+
+name: container_fault_ack
+title: Container fault acknowledgement
+status: proposed
+depends_on: [container_control]
+
+purpose: |
+  Share which ROC stations have seen a specific occurrence of an unhealthy
+  container, non-zero exit, or restart. This record leaves the container and
+  any vessel alarms alone. See [#369](https://github.com/RISE-Maritime/keelson/issues/369).
+
+roles:
+  station:
+    description: Reads the host's live status and writes its own acknowledgement.
+    reads: [container_status, container_fault_ack]
+
+keys:
+  - subject: container_fault_ack
+    payload: keelson.ContainerFaultAcknowledgement
+    key: "{roc_site}/{fault_id}"
+    shape: slot
+    storage: latest
+    writer_field: roc_site
+
+key_notes: |
+  The full key is
+  `{base_path}/@v0/{roc_entity}/pubsub/container_fault_ack/{roc_site}/{fault_id}`.
+  Configure router storage for `…/container_fault_ack/**`. The two wildcard
+  chunks in `…/container_fault_ack/*/*` select every station and occurrence.
+
+  **Occurrence identity.** The host agent publishes an opaque
+  `ContainerInfo.fault_episode_id` on live `container_status`. It must allocate a
+  fresh ID when an episode starts and must never reuse an ID for a different
+  episode. If continuity becomes uncertain, the agent can issue a fresh ID or
+  omit the field. RPC replies may omit it. A console requires an ID from live
+  status to offer or apply an acknowledgement.
+
+  Docker's responder distinguishes containers by runtime ID and exact lifecycle
+  metadata. During an unhealthy episode it carries the ID forward only when its
+  last probe is still in the latest probe log and every subsequent probe failed.
+  A recovery followed by another failure, missing overlap, or responder restart
+  therefore cannot carry an acknowledgement forward. Unusable probe history
+  disables acknowledgement until there is usable evidence again.
+
+  **Deriving `fault_id`.** Take the first 16 bytes of the SHA-256 digest and
+  encode them as lowercase hexadecimal. Hash these values in order as UTF-8,
+  joined by LF (`\n`) with no terminal LF beyond the separators:
+
+  1. `host_entity`
+  2. `host_source`
+  3. `container` (the container name)
+  4. `health` (the full `ContainerHealthStatus` enum name)
+  5. `exit_code` (decimal, or empty when absent)
+  6. `finished_at` (canonical timestamp, or empty when unset)
+  7. `restart_count` (decimal)
+  8. `container_id` (runtime ID)
+  9. `container_state` (the full `ContainerState` enum name)
+  10. `started_at` (canonical timestamp, or empty when unset)
+  11. `fault_episode_id`
+
+  A canonical timestamp is RFC 3339 UTC ending in `Z`, with exactly three
+  fractional digits. Truncate the nanosecond component to milliseconds with
+  integer division by 1,000,000. For example, `2026-11-05T12:00:00.999999999Z`
+  becomes `2026-11-05T12:00:00.999Z`. The start time is treated the same way.
+  Zero is a present exit code. Stations copy the identity fields from the
+  same status snapshot. An acknowledgement with an empty episode ID is legacy
+  and cannot match a live occurrence under this protocol.
+
+  **Reference vectors.** All rows use host `h`, source `s`, container `c`,
+  and start time `2026-11-05T11:00:00.123456789Z`. Prefix the short health
+  and state names below with `CONTAINER_HEALTH_STATUS_` and `CONTAINER_STATE_`.
+
+  | Health | Exit | Finish time input | Restarts | Runtime ID | State | Episode ID | Expected ID |
+  |---|---|---|---|---|---|---|---|
+  | UNHEALTHY | absent | unset | 0 | runtime-a | RUNNING | episode-a | `1095f518ab2256876ab20d80d8a9e827` |
+  | NONE | 143 | 2026-11-05T12:00:00.999999999Z | 3 | runtime-b | EXITED | episode-b | `f839a5368196db7b436c4123ebb6954c` |
+  | UNHEALTHY | 0 | unset | 0 | runtime-a | RUNNING | episode-a | `7d73587c1b51bf38e2371562d958d202` |
+
+actions:
+  acknowledge:
+    by: station
+    publish: container_fault_ack
+    sets: {acknowledged: true}
+  undo:
+    by: station
+    publish: container_fault_ack
+    sets: {acknowledged: false}
+
+lifecycle: []
+
+flows: {}
+
+invariants:
+  - A station writes and undoes only its own key. The payload roc_site matches the key segment.
+  - A live fault is acknowledged when any station's matching record says acknowledged is true. Show every acknowledger.
+  - Undo writes acknowledged false to the station's key so consoles that already saw the acknowledgement receive the change.
+  - A console only applies an acknowledgement to the matching ID for the live occurrence.
+
+not_solved: |
+  Deployments configure router storage and expiry. A storage reaper should
+  eventually expire records for cleared occurrences.

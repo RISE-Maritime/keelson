@@ -183,6 +183,11 @@ message ContainerInfo {
   repeated ContainerPortBinding ports = 18;
   repeated ContainerNetworkAttachment networks = 19;
   repeated ContainerMount mounts = 20;
+
+  // Opaque occurrence identifier published in container_status while a fault
+  // is active and the responder has enough evidence to identify it. See
+  // protocols/container_fault_ack.yaml. Unset in container_control RPC replies.
+  optional string fault_episode_id = 21;
 }
 
 

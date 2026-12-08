@@ -91,6 +91,23 @@ uv run protoc \
     --ts_proto_opt=outputServices=generic-definitions \
     ../../interfaces/*.proto ${DOMAIN_PROTOS}
 
+# Fault IDs use truncated milliseconds. At epoch-scale dates, adding fractional
+# milliseconds as a float can round the last nanoseconds into the next second.
+uv run python - <<'PYTHON'
+from pathlib import Path
+
+for name in (
+    "payloads/ContainerHost.ts",
+    "interfaces/ContainerHost.ts",
+    "payloads/ContainerFaultAcknowledgement.ts",
+):
+    path = Path("keelson") / name
+    source = path.read_text()
+    old = "millis += (t.nanos || 0) / 1_000_000;"
+    assert source.count(old) == 1, f"Unexpected timestamp decoder in {path}"
+    path.write_text(source.replace(old, "millis += Math.trunc((t.nanos || 0) / 1_000_000);"))
+PYTHON
+
 # Emit the service registry: interfaces.yaml key -> generated ts-proto
 # ServiceDefinition, so generic clients can enumerate interfaces and
 # resolve procedure request/response codecs at runtime (the JS

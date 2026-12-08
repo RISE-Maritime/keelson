@@ -59,6 +59,7 @@ CONTAINER_INFO_FIELDS = {
     "ports": 18,
     "networks": 19,
     "mounts": 20,
+    "fault_episode_id": 21,
 }
 
 #: The three deployment-detail messages. Pinned for the same reason as above: a

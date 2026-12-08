@@ -234,3 +234,75 @@ class TestDeploymentDetail:
         assert (list(container.ports), list(container.mounts)) == ([], [])
         assert list(container.networks) == []
         assert b"hunter2" not in published.puts[0]
+
+
+def _fault_snapshot(
+    *probes, id="runtime", status="running", health="unhealthy", exit_code=None, start=0
+):
+    fault = snapshot(name="c", container_id=id, status=status)
+    fault.attrs["State"].update(
+        StartedAt=f"2026-11-05T11:00:00.{start:09d}Z",
+        Health={
+            "Status": health,
+            "Log": [
+                {"End": f"2026-11-05T11:00:{second:02d}Z", "ExitCode": code}
+                for second, code in probes
+            ],
+        },
+    )
+    if exit_code is not None:
+        fault.attrs["State"].update(
+            ExitCode=exit_code, FinishedAt="2026-11-05T12:00:00.999999999Z"
+        )
+    return fault
+
+
+def test_health_episode_survives_failing_probes_and_changes_after_a_flap(
+    publisher_factory,
+):
+    backend = FakeBackend(snapshots=[_fault_snapshot((1, 1))])
+    pub, _ = publisher_factory(backend)
+    first = pub._snapshot()[0].fault_episode_id
+    assert first
+    backend.snapshots = [_fault_snapshot((1, 1), (2, 1))]
+    assert pub._snapshot()[0].fault_episode_id == first
+    backend.snapshots = [_fault_snapshot((2, 1), (3, 0), (4, 1), (5, 1), (6, 1))]
+    assert pub._snapshot()[0].fault_episode_id not in ("", first)
+
+
+def test_health_history_gaps_and_missing_probes_never_reuse_an_id(publisher_factory):
+    backend = FakeBackend(snapshots=[_fault_snapshot((1, 1))])
+    pub, _ = publisher_factory(backend)
+    first = pub._snapshot()[0].fault_episode_id
+    backend.snapshots = [_fault_snapshot((9, 1))]
+    second = pub._snapshot()[0].fault_episode_id
+    assert second not in ("", first)
+    backend.snapshots = [_fault_snapshot()]
+    assert not pub._snapshot()[0].HasField("fault_episode_id")
+    backend.snapshots = [_fault_snapshot((9, 1))]
+    third = pub._snapshot()[0].fault_episode_id
+    assert third not in ("", first, second)
+    restarted, _ = publisher_factory(backend)
+    assert restarted._snapshot()[0].fault_episode_id not in ("", first, second, third)
+    backend.snapshots = [_fault_snapshot((9, 1), id="new-container")]
+    assert pub._snapshot()[0].fault_episode_id not in ("", first, second, third)
+
+
+def test_lifecycle_faults_keep_one_episode_per_occurrence(publisher_factory):
+    backend = FakeBackend(
+        snapshots=[_fault_snapshot(status="exited", health="none", exit_code=143)]
+    )
+    pub, _ = publisher_factory(backend)
+    first = pub._snapshot()[0].fault_episode_id
+    assert first and pub._snapshot()[0].fault_episode_id == first
+    backend.snapshots = [
+        _fault_snapshot(status="restarting", health="none", exit_code=143)
+    ]
+    second = pub._snapshot()[0].fault_episode_id
+    assert second not in ("", first)
+    backend.snapshots = [
+        _fault_snapshot(status="exited", health="none", exit_code=143, start=1)
+    ]
+    assert pub._snapshot()[0].fault_episode_id not in ("", first, second)
+    backend.snapshots = [_fault_snapshot(status="exited", health="none", exit_code=0)]
+    assert not pub._snapshot()[0].HasField("fault_episode_id")

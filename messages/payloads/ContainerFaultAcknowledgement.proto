@@ -20,20 +20,17 @@ package keelson;
 //
 // A SNAPSHOT, NOT AN EVENT. Meant to be backed by a router storage, so a station that joins later
 // sees what was acknowledged before it arrived. Rules and the fault_id derivation:
-// protocol-specification.md §7.4a.
+// protocols/container_fault_ack.yaml.
 message ContainerFaultAcknowledgement {
   // When this station wrote this record.
   google.protobuf.Timestamp timestamp = 1;
 
   // The occurrence, as one key token: lowercase hex of the first 16 bytes of the SHA-256 of the
-  // canonical string in §7.4a. A SINGLE token by construction, so `container_fault_ack/*/*` covers
-  // it. Every client derives it from the fields below, so two stations name the same occurrence the
-  // same way without asking each other.
+  // canonical string in the fault acknowledgement protocol. It is a single key token, so
+  // `container_fault_ack/*/*` covers it. Stations derive it from the same responder snapshot.
   string fault_id = 2;
 
   // The occurrence itself, so a station can render the record without the host's container list.
-  // A NEW OCCURRENCE IS A NEW fault_id: a different exit code, finish time or restart count arrives
-  // unacknowledged everywhere, and an old acknowledgement can never silence a new fault.
   string host_entity = 3;                  // the host's entity
   string host_source = 4;                  // the container_control responder on it
   string container = 5;                    // the container's name
@@ -48,4 +45,13 @@ message ContainerFaultAcknowledgement {
 
   // Who, as `operator@roc_site`.
   string operator_id = 11;
+
+  // Copy these identity fields from the same live ContainerInfo snapshot.
+  string container_id = 12;
+  ContainerState container_state = 13;
+  google.protobuf.Timestamp started_at = 14;
+  string fault_episode_id = 15;
+
+  // The station segment of this acknowledgement's storage key.
+  string roc_site = 16;
 }
