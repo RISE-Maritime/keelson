@@ -203,6 +203,7 @@ Configuration changes applied via `set_config` take effect on the next publish i
 |---|---|---|
 | `length_over_all_m` | `TimestampedFloat` | Length over all in meters |
 | `breadth_over_all_m` | `TimestampedFloat` | Breadth over all in meters |
+| `draught_max_m` | `TimestampedFloat` | Maximum draught in meters (if configured) |
 | `frame_transform` | `foxglove.FrameTransform` | One message per configured frame transform |
 | `mmsi_number` | `TimestampedInt` | MMSI number (if configured) |
 | `imo_number` | `TimestampedInt` | IMO number (if configured) |
@@ -211,6 +212,21 @@ Configuration changes applied via `set_config` take effect on the next publish i
 | `location_fix_accuracy_horizontal_m` | `TimestampedFloat` | Horizontal accuracy as drms (if configured) |
 | `location_fix_accuracy_vertical_m` | `TimestampedFloat` | Vertical one-sigma accuracy (if configured) |
 | `configuration_json` | `TimestampedString` | Full configuration JSON, published on startup and after `set_config` |
+
+### Draught and under-keel clearance
+
+Two of the vessel's own values that under-keel monitoring and chart safety start from:
+
+- `draught_max_m`, top level: her deepest point below the waterline in her deepest loaded condition.
+  It is published on the `draught_max_m` subject, like length and breadth. It is not
+  `Route.Leg.draught_max_m`, a waterway's limit (a lock, a channel), and not
+  `RouteInfo.vessel_draft_m`, which is what one route was planned for.
+- `operational_limits.min_ukc_static_m`: the static under-keel clearance she must keep, the
+  company's UKC policy for this vessel. A route leg's `ukc_static_m` is the value planned for that
+  leg.
+
+Chart safety settings (safety contour, safety depth, shallow and deep contours) are not here. They
+are an ECDIS's, derived from these two values.
 
 ### CCRP — Consistent Common Reference Point (Navigation)
 
