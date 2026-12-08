@@ -1232,29 +1232,29 @@ fixed.
 > `ChecklistSync.kt`, which are independent transcriptions of the same rules),
 > or **[proposed]** where it is settled here for the first time.
 >
-> **§7.1–7.4 now live in [`protocols/checklist.yaml`](protocols/checklist.md)**
-> (§8), which is normative for them; the headings below remain so references
-> to them still resolve. §7.5 (watch handover) stays here until #295 moves it.
+> **§7.1–7.4 now live in [the checklist protocol](protocols/checklist.md).**
+> The protocol is proposed during the client migration. The headings below
+> keep existing references valid. §7.5 covers watch handover.
 
 ### 7.1 Why this section exists
 
-Moved to [`protocols/checklist.yaml`](protocols/checklist.md): its purpose.
+See the [checklist protocol](protocols/checklist.md) for its purpose.
 
-### 7.2 Merge rules **[as-built]**
+### 7.2 Merge rules
 
-Moved to [`protocols/checklist.yaml`](protocols/checklist.md). Each row of the merge table is one of its invariants, worded as it was here; the first invariant is the rule this section opened with: **a receiver MUST NOT assign a received `ChecklistState` over local state.**
+See the invariants in the [checklist protocol](protocols/checklist.md).
 
-### 7.3 Durability **[as-built]**
+### 7.3 Durability
 
-Moved to [`protocols/checklist.yaml`](protocols/checklist.md). The table is its key table (storage column), and the deployment notes are its key notes.
+See the key table and key notes in the [checklist protocol](protocols/checklist.md).
 
-#### 7.3.1 Re-assertion **[as-built]**
+#### 7.3.1 Re-assertion
 
-Moved to [`protocols/checklist.yaml`](protocols/checklist.md): its key notes and invariants.
+See the key notes in the [checklist protocol](protocols/checklist.md).
 
 ### 7.4 Deliberately not solved
 
-Moved to [`protocols/checklist.yaml`](protocols/checklist.md): its *Not solved* section, verbatim.
+See the remaining gaps in the [checklist protocol](protocols/checklist.md).
 
 ### 7.5 Watch handover **[proposed]**
 
