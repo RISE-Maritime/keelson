@@ -16,7 +16,7 @@ Records envelopes to an MCAP file, injecting the appropriate message schemas for
 
 ```
 usage: keelson2mcap [-h] [--log-level LOG_LEVEL] [--mode {peer,client}] [--connect CONNECT]
-                    [--listen LISTEN] [--zenoh-config ZENOH_CONFIG] -k KEY
+                    [--listen LISTEN] [--zenoh-config ZENOH_CONFIG] -k KEY [-x EXCLUDE_KEY]
                     --output-folder OUTPUT_FOLDER [--file-name FILE_NAME] [--query | --no-query]
                     [--show-frequencies | --no-show-frequencies]
                     [--extra-subjects-types EXTRA_SUBJECTS_TYPES]
@@ -42,6 +42,9 @@ options:
                         here. --mode/--connect/--listen still win where they overlap. Falls back
                         to the ZENOH_CONFIG environment variable. (default: None)
   -k, --key KEY         Key expressions to subscribe to from the Zenoh session
+  -x, --exclude-key EXCLUDE_KEY
+                        Zenoh key expression to exclude from recording. Repeat for multiple
+                        exclusions. (default: [])
   --output-folder OUTPUT_FOLDER
                         Folder path where recordings will be stored.
   --file-name FILE_NAME
@@ -85,7 +88,7 @@ options:
 ### Example
 
 ```bash
-# Record all keys under a realm with hourly rotation.
+# Record a vessel with hourly rotation and exclude its logs.
 #
 # Two -k patterns are required to capture both own-entity messages and
 # observations of external entities published under the @target/ extension
@@ -101,8 +104,17 @@ uv run python connectors/mcap/bin/keelson2mcap.py \
   --file-name "%Y-%m-%d_%H%M%S" \
   --rotate-when H \
   -k "rise/@v0/my_vessel/pubsub/**" \
-  -k "rise/@v0/my_vessel/pubsub/**/@target/**"
+  -k "rise/@v0/my_vessel/pubsub/**/@target/**" \
+  -x "rise/@v0/my_vessel/pubsub/log_message/**"
 ```
+
+### Excluding keys
+
+Repeat `-x` / `--exclude-key` to drop matching samples, including replies to
+the startup storage query. An exclusion takes precedence over any matching
+include expression. The recorder logs the exclusions at startup and reports
+excluded counts separately with `--show-frequencies`. Restart the recorder
+with the new arguments to change the exclusions.
 
 ### Timestamps
 
