@@ -1152,12 +1152,15 @@ because three of them constrain future work rather than ending it.
 
    Three rules follow:
 
-   * **Legs carry context labels, never limit values.** A leg already says
-     what context it is in (`colreg_traffic_intensity`, `colreg_situation`,
-     hazard zones). A per-leg wind limit would be a conclusion drawn from
-     capability, leg geometry and local hazards, stored without its derivation:
-     it drifts silently when an input changes, and no validator can tell an
-     `8.0` consistent with the validated envelope from a typo for `18.0`.
+   * **Legs carry context labels and limits from their own geometry or plan.**
+     Leg-specific limits include speed over ground and through water, the
+     cross-track corridor, minimum depth, under-keel clearance, and vessel
+     dimension bounds. Legs carry no environmental thresholds for wind,
+     waves, or visibility. `RouteInfo` holds route-wide environmental passage
+     restrictions. The platform's capability envelope determines capability
+     limits using context such as `colreg_traffic_intensity`,
+     `colreg_situation`, and hazard zones. A wind limit copied from that
+     envelope onto a leg could become stale when an input changes.
    * **The context-conditioned envelope is a versioned, approvable platform
      artifact, evaluated through `warrant_aggregator`** (#413, #414). A
      coupled, context-conditioned envelope is a defeasible argument, which is
@@ -1177,7 +1180,9 @@ because three of them constrain future work rather than ending it.
      `sog_max_knots`: the highest minimum and the lowest maximum. A leg narrows
      the route and never widens it. A leg whose bounds do not intersect the
      route's is a route issue for `validate_route` to report; a validator MUST
-     NOT pick a winner. This is the precedent for any future per-leg override.
+     NOT pick a winner. The same precedence applies to future restrictions
+     from the leg's geometry or plan that refine a route-wide bound of the
+     same kind.
      Speed Through Water has no route-level bound; a leg's `stw_*` stand alone.
    * **`limit_id` naming** (`EnvelopeExceedance`, `EnvelopeLimitState`). A
      passage restriction is named by its `RouteInfo` field, bare
