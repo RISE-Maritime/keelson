@@ -20,15 +20,21 @@ import "EmergencyStopState.proto";
 // - `stop` latches at once, then the executor cuts its outputs (propulsion
 //   off, every stream connection removed). While latched the executor refuses
 //   every act with ErrorResponse INVALID_STATE; reads are still served.
-// - A `stop` while latched keeps the latch and records its request_id as the
-//   latched STOP. Repeating the same request_id changes nothing.
+// - Every `stop` runs the cut, also while latched: stopping again is how a
+//   stopper retries a cut that did not take. A `stop` while latched keeps the
+//   latch and records its request_id as the latched STOP.
+// - An empty request_id is refused with ErrorResponse INVALID_ARGUMENT and
+//   latches nothing.
+// - The executor also gates its output path on the latch, so nothing reaches
+//   the equipment after a STOP, even from a call accepted just before it.
 // - `reset` clears the latch only if it names the latched STOP; otherwise
 //   ErrorResponse INVALID_STATE. A reset while clear succeeds and changes
 //   nothing. Connections are not restored: whoever drives must reconnect.
 // - The latch is not kept across an executor restart.
 //
 // Both procedures reply with the executor's state after the call, which it
-// also publishes on `emergency_stop_state/{source_id}`.
+// also publishes on `emergency_stop_state/{source_id}`. `stop` replies after
+// the cut, so a stopper SHOULD wait at least 5 s for replies.
 
 message StopRequest {
   // Chosen by the caller, non-empty. Unique per STOP.

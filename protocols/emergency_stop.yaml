@@ -73,16 +73,20 @@ actions:
     by: stopper
     rpc: emergency_stop/v1
     note: >
-      On every executor at once, with a caller-chosen non-empty `request_id`.
-      Each executor replies with its state after the call.
+      On every executor at once, with a caller-chosen non-empty `request_id`;
+      an empty one is refused with `ErrorResponse` INVALID_ARGUMENT and latches
+      nothing. Each executor replies with its state after the cut, so the
+      stopper waits at least 5 s for replies.
   latch:
     by: executor
     publish: emergency_stop_state
     sets: {state: STATE_LATCHED}
     note: >
       Latch first, then cut: acts are refused from this moment, even while the
-      cut is still in progress. A STOP while latched keeps the latch and makes
-      its `request_id` the latched one; the cut is not repeated.
+      cut is still in progress. The executor also gates its output path on the
+      latch, so an act accepted just before the STOP drives nothing. A STOP
+      while latched keeps the latch, makes its `request_id` the latched one
+      and runs the cut again: stopping again retries a cut that did not take.
   refuse_act:
     by: executor
     rpc: {class: act}

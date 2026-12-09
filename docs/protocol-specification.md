@@ -514,9 +514,11 @@ A caller MAY address every source serving a procedure on an entity in one call, 
 
 Such a call MUST be issued with `QueryTarget.ALL` and `ConsolidationMode.NONE`. Every queryable is declared `complete`, and the default target only promises to reach the best match, which across routers may be a single source. Consolidation could merge replies that belong to different sources.
 
-The caller collects replies until its own timeout. Each reply's key names the source that answered. To tell which sources did not answer, the caller compares the repliers with the interface's liveliness tokens (§3.5). A missing reply is a fault to surface, as in §3.6.
+The caller collects replies until its own timeout. A responder may reply only after acting, so the timeout bounds which replies the caller sees, not what the responders do. Each reply's key names the source that answered. To tell which sources did not answer, the caller compares the repliers with the interface's liveliness tokens (§3.5). A missing reply is a fault to surface, as in §3.6.
 
-The first user is `emergency_stop/v1` (`protocols/emergency_stop.yaml`).
+The first user is `emergency_stop/v1` (`protocols/emergency_stop.yaml`), whose callers SHOULD wait at least 5 s.
+
+## 4. Message definition specification
 
 
 Most messages include a timestamp field, following the [Google Protobuf Timestamp specification](https://protobuf.dev/reference/protobuf/google.protobuf/#timestamp). The primary timestamp represents the system time of the logging computer. If synchronization with, or tracking of, other timekeeping devices or systems is logged with subject `time`.

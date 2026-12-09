@@ -64,7 +64,7 @@ def test_starts_clear(latch):
     assert latch.state().state == CLEAR
 
 
-def test_stop_latches_cuts_once_and_publishes(latch, cut):
+def test_stop_latches_cuts_and_publishes(latch, cut):
     state = latch.trigger("s-1")
     assert state.state == LATCHED and state.request_id == "s-1"
     assert latch.latched
@@ -72,18 +72,19 @@ def test_stop_latches_cuts_once_and_publishes(latch, cut):
     assert _published_states(latch) == [(LATCHED, "s-1")]
 
 
-def test_repeated_stop_is_a_no_op(latch, cut):
+def test_repeated_stop_cuts_again_without_a_state_change(latch, cut):
+    # A repeated STOP is how a stopper retries a cut that did not take.
     latch.trigger("s-1")
     latch.trigger("s-1")
-    cut.assert_called_once()
+    assert cut.call_count == 2
     assert _published_states(latch) == [(LATCHED, "s-1")]
 
 
-def test_newer_stop_becomes_the_latched_one_without_cutting_again(latch, cut):
+def test_newer_stop_becomes_the_latched_one(latch, cut):
     latch.trigger("s-1")
     state = latch.trigger("s-2")
     assert state.request_id == "s-2"
-    cut.assert_called_once()
+    assert cut.call_count == 2
     with pytest.raises(LatchMismatch):
         latch.reset("s-1")
     assert latch.latched

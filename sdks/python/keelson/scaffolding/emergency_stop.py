@@ -43,10 +43,16 @@ _LATCHED_DESCRIPTION = "emergency stop latched"
 class EmergencyStopLatch:
     """The emergency stop latch of one executor.
 
-    ``cut`` is called once per transition into LATCHED, after the latch is
-    set, so acts are already refused while it runs. It is not called again for
-    a STOP that arrives while latched. An exception from ``cut`` is logged and
-    the latch stays set.
+    ``cut`` is called on every STOP, after the latch is set, so acts are
+    already refused while it runs. A STOP while latched runs it again: that is
+    how a stopper retries a cut that did not take. ``cut`` must therefore be
+    safe to repeat. An exception from ``cut`` is logged and the latch stays
+    set.
+
+    :meth:`guard` refuses calls that arrive while latched; it cannot stop a
+    call that passed the guard just before the STOP. An executor must also
+    gate its output path on :attr:`latched` (for example: send nothing to the
+    actuators while latched), so nothing reaches the equipment after a STOP.
     """
 
     def __init__(
@@ -69,6 +75,9 @@ class EmergencyStopLatch:
         self._log = log or logger
 
         self._lock = threading.Lock()
+        # Serialises read-and-put so the last sample on the wire is the
+        # current state, whatever order concurrent changes publish in.
+        self._publish_lock = threading.Lock()
         self._state = EmergencyStopState(state=EmergencyStopState.STATE_CLEAR)
 
         self._publisher = None
@@ -96,19 +105,20 @@ class EmergencyStopLatch:
         if not request_id:
             raise ValueError("request_id must not be empty")
         with self._lock:
-            was_latched = self._state.state == EmergencyStopState.STATE_LATCHED
-            changed = not was_latched or self._state.request_id != request_id
+            changed = (
+                self._state.state != EmergencyStopState.STATE_LATCHED
+                or self._state.request_id != request_id
+            )
             self._state = EmergencyStopState(
                 state=EmergencyStopState.STATE_LATCHED, request_id=request_id
             )
         if changed:
             self._log.warning("Emergency stop latched (request_id=%s)", request_id)
             self._publish()
-        if not was_latched:
-            try:
-                self._cut()
-            except Exception:
-                self._log.exception("Emergency stop cut failed; latch stays set")
+        try:
+            self._cut()
+        except Exception:
+            self._log.exception("Emergency stop cut failed; latch stays set")
         return self.state()
 
     def reset(self, request_id: str) -> EmergencyStopState:
@@ -211,10 +221,11 @@ class EmergencyStopLatch:
     def _publish(self) -> None:
         if self._publisher is None:
             return
-        try:
-            self._publisher.put(keelson.enclose(self.state().SerializeToString()))
-        except Exception:
-            self._log.exception("Failed to publish %s", SUBJECT)
+        with self._publish_lock:
+            try:
+                self._publisher.put(keelson.enclose(self.state().SerializeToString()))
+            except Exception:
+                self._log.exception("Failed to publish %s", SUBJECT)
 
     def _snapshot_loop(self) -> None:
         while not self._closed.wait(self._snapshot_period_s):

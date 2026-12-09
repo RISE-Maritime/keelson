@@ -674,18 +674,23 @@ socket; RPC handlers cannot stall telemetry.
   `MAV_CMD_DO_FLIGHTTERMINATION`. The connector picks the mapping from the
   vehicle's `MAV_TYPE`, captured from its first HEARTBEAT — so on
   rover/boat the RPC actually stops the vehicle instead of returning a
-  silent `UNSUPPORTED`. It is legacy: it feeds the same latch as
-  `emergency_stop/v1`.
+  silent `UNSUPPORTED`. **Deprecated:** it feeds the same latch as
+  `emergency_stop/v1` (keeping an already latched `request_id`) and will be
+  removed once callers have moved to `emergency_stop/v1`.
 - **`emergency_stop/v1` `stop` / `reset`** — the latch
   (`protocols/emergency_stop.yaml`). `stop` drops every control-axis
-  connection, then cuts the outputs as above. While latched every procedure
+  connection, then cuts the outputs as above, retrying up to 3 times (1 s
+  ACK wait each) and logging an error if the autopilot never accepts. Every
+  `stop` cuts again, also while latched, so stopping again retries. While
+  latched no `RC_CHANNELS_OVERRIDE` is sent, whatever mapping exists. While latched every procedure
   except `get_param`, `list_params`, `download_mission`,
   `get_control_mapping` and the legacy `emergency_stop` is refused with
   `ErrorResponse` `INVALID_STATE`. `reset` must name the latched
   `request_id`; mappings are not restored. The state is published on
   `emergency_stop_state/{source_id}` on every change and every 5 s. A stopper
   calls `stop` on `.../@rpc/emergency_stop/v1/stop/**` with
-  `QueryTarget.ALL` to reach every executor at once.
+  `QueryTarget.ALL` to reach every executor at once, and waits at least 5 s
+  for replies.
 - **`save_params`** — persists in-memory params to non-volatile storage.
   Maps onto `MAV_CMD_PREFLIGHT_STORAGE`. **No-op on ArduPilot:** ArduPilot
   persists every `set_param` write to storage immediately, so the bulk
