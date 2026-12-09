@@ -23,7 +23,8 @@ by the generated `interfaces/__init__.py`): `list_interfaces()`,
 `get_procedures()`, `get_procedure_schemas()`,
 `get_procedure_message_classes()`, `get_interface_descriptor()`,
 `get_interfaces_file_descriptor_set()`, `invoke_procedure()` (single-reply,
-raises typed `RpcError` on `reply_err`). Built from the bundled interface
+raises typed `RpcError` on `reply_err`; `attachment=` sends the §3.8 map,
+keys as constants such as `keelson.ATTACHMENT_CALLER`). Built from the bundled interface
 FileDescriptorSet + `interfaces.yaml`; generic clients (bridges, debug
 UIs) use this instead of importing per-interface stubs.
 
@@ -53,7 +54,7 @@ Application scaffolding subpackage. Exports in `scaffolding/__init__.py`:
 | `cli.py` | `add_common_arguments()`, `create_zenoh_config()` |
 | `signals.py` | `GracefulShutdown` |
 | `liveliness.py` | `LivelinessMonitor`, `declare_liveliness()` (composite), `declare_source_liveliness()`, `declare_pubsub_subject_liveliness()`, `declare_rpc_interface_liveliness()`, `PubsubSubjectLivelinessManager`, `declare_liveliness_token()` (legacy, deprecated) |
-| `rpc.py` | `serve_rpc()` (per-interface dispatcher: queryables + audit logging + interface liveliness token), `RpcOp`, `RpcServer`, `ReplyTracker`, `reply_err()` |
+| `rpc.py` | `serve_rpc()` (per-interface dispatcher: queryables + audit logging + interface liveliness token), `RpcOp` (`.attachment`, `.caller`), `RpcServer`, `ReplyTracker`, `reply_err()`, `encode_rpc_attachment()` / `decode_rpc_attachment()` (§3.8 string map) |
 | `queue_utils.py` | `check_queue_backpressure()` |
 | `exceptions.py` | `suppress_exception()` |
 | `logging.py` | `setup_logging()` |

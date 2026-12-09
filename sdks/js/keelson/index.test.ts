@@ -1,5 +1,11 @@
-import { isSubjectWellKnown, getSubjectSchema, getProtobufClassFromTypeName, encodePayloadFromTypeName, decodePayloadFromTypeName, encloseFromTypeName, construct_pubSub_key, parse_pubsub_key, get_subject_from_pubsub_key, construct_rpc_key, construct_rpc_interface_liveliness_key, construct_pubsub_subject_liveliness_keys, parse_rpc_key, isInterfaceWellKnown, getInterfaceService } from './index';
+import { isSubjectWellKnown, getSubjectSchema, getProtobufClassFromTypeName, encodePayloadFromTypeName, decodePayloadFromTypeName, encloseFromTypeName, construct_pubSub_key, parse_pubsub_key, get_subject_from_pubsub_key, construct_rpc_key, construct_rpc_interface_liveliness_key, construct_pubsub_subject_liveliness_keys, parse_rpc_key, isInterfaceWellKnown, getInterfaceService, ATTACHMENT_CALLER } from './index';
 import { Log } from './payloads/foxglove/Log';
+
+describe("ATTACHMENT_CALLER", () => {
+    it("is the caller key of the RPC attachment (spec §3.8)", () => {
+        expect(ATTACHMENT_CALLER).toBe("caller");
+    });
+});
 
 describe("isSubjectWellKnown", () => {
     it("knows when something is well known", () => {

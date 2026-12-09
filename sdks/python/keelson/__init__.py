@@ -42,6 +42,11 @@ KEELSON_RPC_INTERFACE_LIVELINESS_KEY_FORMAT = (
     KEELSON_BASE_KEY_FORMAT + "/@rpc/{interface}/{version}/*/{source_id}"
 )
 
+# RPC attachment keys (protocol-specification.md §3.8). The attachment is a
+# zenoh-ext serialized map of string keys to string values; these are the
+# keys the specification defines.
+ATTACHMENT_CALLER = "caller"  # who makes the call: "{id}@{location}", a claim
+
 PUB_SUB_KEY_PARSER = parse.compile(KEELSON_PUB_SUB_KEY_FORMAT)
 REQ_REP_KEY_PARSER = parse.compile(KEELSON_REQ_REP_KEY_FORMAT)
 LIVELINESS_KEY_PARSER = parse.compile(

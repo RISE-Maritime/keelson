@@ -5,15 +5,31 @@ from unittest.mock import Mock
 
 import pytest
 
+import zenoh
+
+import keelson
 from keelson.interfaces.ErrorResponse_pb2 import ErrorResponse
-from keelson.scaffolding import ReplyTracker, RpcOp, reply_err, serve_rpc
+from keelson.scaffolding import (
+    ReplyTracker,
+    RpcOp,
+    decode_rpc_attachment,
+    encode_rpc_attachment,
+    reply_err,
+    serve_rpc,
+)
+
+# zenoh-ext bytes of {"caller": "carl@roc2", "x": "y"}, produced by zenoh-ts
+# 1.10.2 (zserialize with ZS.map(ZS.string(), ZS.string())). Pins the format
+# shared with the TypeScript and Rust bindings.
+_TS_BYTES = bytes.fromhex("020663616c6c6572096361726c40726f633201780179")
 
 
-def _make_query(request_bytes: bytes = b""):
+def _make_query(request_bytes: bytes = b"", attachment=None):
     query = Mock()
     payload = Mock()
     payload.to_bytes = Mock(return_value=request_bytes)
     query.payload = payload if request_bytes else None
+    query.attachment = attachment
     return query
 
 
@@ -182,6 +198,67 @@ def test_summarizer_appears_in_audit_log_and_is_error_contained(session, caplog)
     assert any("seek(target=42) called" in m for m in messages)
     assert any("bad(<unparseable>) called" in m for m in messages)
     assert any("seek(target=42) -> OK" in m for m in messages)
+
+
+def _serve_capturing(session):
+    seen = {}
+
+    def handler(op: RpcOp):
+        seen["op"] = op
+        op.reply_ok()
+
+    serve_rpc(
+        session,
+        base_path="realm",
+        entity_id="boat",
+        responder_id="conn/0",
+        interface="replay_control",
+        handlers={"play": handler},
+    )
+    return seen, _declared_callbacks(session)["play"][1]
+
+
+@pytest.mark.unit
+def test_attachment_matches_the_zenoh_ts_bytes():
+    assert encode_rpc_attachment({"caller": "carl@roc2", "x": "y"}) == _TS_BYTES
+    assert dict(decode_rpc_attachment(_TS_BYTES)) == {"caller": "carl@roc2", "x": "y"}
+
+
+@pytest.mark.unit
+def test_caller_reaches_the_handler_and_the_audit_log(session, caplog):
+    seen, callback = _serve_capturing(session)
+    attachment = zenoh.ZBytes(
+        encode_rpc_attachment({keelson.ATTACHMENT_CALLER: "carl@roc2"})
+    )
+    with caplog.at_level(logging.INFO, logger="keelson.scaffolding.rpc"):
+        callback(_make_query(attachment=attachment))
+    assert seen["op"].caller == "carl@roc2"
+    assert any("play() called by carl@roc2" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.unit
+def test_no_attachment_means_no_caller(session):
+    seen, callback = _serve_capturing(session)
+    callback(_make_query())
+    assert seen["op"].caller is None
+    assert dict(seen["op"].attachment) == {}
+
+
+@pytest.mark.unit
+def test_undecodable_attachment_is_treated_as_none(session):
+    seen, callback = _serve_capturing(session)
+    query = _make_query(attachment=zenoh.ZBytes(b"\xff\xff\xff"))
+    callback(query)
+    assert seen["op"].caller is None
+    query.reply.assert_called_once()
+
+
+@pytest.mark.unit
+def test_unknown_keys_are_kept_and_do_not_change_the_caller(session):
+    seen, callback = _serve_capturing(session)
+    callback(_make_query(attachment=zenoh.ZBytes(_TS_BYTES)))
+    assert seen["op"].caller == "carl@roc2"
+    assert seen["op"].attachment["x"] == "y"
 
 
 @pytest.mark.unit

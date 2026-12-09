@@ -15,6 +15,18 @@ const KEELSON_PUB_SUB_KEY_FORMAT = KEELSON_BASE_KEY_FORMAT + "/pubsub/{subject}/
 const KEELSON_REQ_REP_KEY_FORMAT = KEELSON_BASE_KEY_FORMAT + "/@rpc/{interface}/{version}/{procedure}/{source_id}"
 const KEELSON_RPC_INTERFACE_LIVELINESS_KEY_FORMAT = KEELSON_BASE_KEY_FORMAT + "/@rpc/{interface}/{version}/*/{source_id}"
 
+// RPC attachment keys (protocol-specification.md §3.8). The attachment is a
+// zenoh-ext serialized map of string keys to string values. This SDK does not
+// depend on zenoh; serialize with zenoh-ts:
+//
+//   import { zserialize, ZS } from "@eclipse-zenoh/zenoh-ts/ext";
+//   const attachment = zserialize(
+//       new Map([[ATTACHMENT_CALLER, "carl@roc2"]]), ZS.map(ZS.string(), ZS.string()));
+//   session.get(key, { payload, attachment });
+
+/** Who makes the call: "{id}@{location}", e.g. "carl@roc2". A claim. */
+export const ATTACHMENT_CALLER = "caller";
+
 // An interface version chunk is v{N} with N a positive integer.
 function isValidInterfaceVersion(version: string): boolean {
     return /^v[1-9][0-9]*$/.test(version);

@@ -58,6 +58,22 @@ entity prefix; nothing may branch on the source.
 
 RPC stands for remote procedure call and refers to the queryables in zenoh. So both connectors and processors can use both pubsub and rpc (queryables) depending on how the api is designed.
 
+### Executors and acts
+
+An **executor** is a source that turns what it receives on the bus into effect outside the bus: on actuators, propulsion, steering, payload machinery, or another control system it commands. Being an executor is a property of an effect, not of a process. `mavlink2keelson` is an executor for the axes it drives and for the orders it forwards to the autopilot, and a producer for the telemetry it publishes. A bridge that forwards into a control network (autopilot PGNs on NMEA 2000) is an executor. Recorders, displays, processors that publish only to the bus, and bridges into systems that do not act are not. The test: if this process stopped, would something outside the bus stop being driven?
+
+A **connection** binds one stream, by its exact key (subject and `source_id`, no wildcards), to one effect of an executor. A mapping of a control axis to a joystick stream is a connection. "All joysticks" is not.
+
+An **act** is an RPC call that changes what an executor does: making or removing a connection, an order, a mode change.
+
+1. Publishing is unrestricted. Nothing published has effect by itself.
+2. An executor MUST act on a stream only while a connection to it is in force.
+3. A connection is made in one of two ways only: by deployment config read at startup, or by an act. An executor MUST NOT make one by itself: no default subscriptions, no discovery, no wildcards. Config is a connection made by whoever deploys the vessel, fixed for the life of the process.
+4. An executor MUST publish the connections in force, on change and at a regular rate, so that recordings show what was driving it. Where the executor keeps control ownership, its `control_ownership` state carries them.
+5. An executor MAY restrict who may perform an act, by the `caller` attachment (§3.8). The emergency stop MUST NOT be restricted. Other emergency acts that steer (crash stop and similar manoeuvres) are orders like any other, and MAY be restricted.
+6. Every executor MUST serve `emergency_stop/v1` (`protocols/emergency_stop.yaml`). On STOP it latches, removes every connection, cuts its outputs and publishes its stop state. RESET does not restore connections: they are made again by an act.
+7. A stream connected to an executor is trusted as named. Where that is not enough, a static Zenoh ACL on `put` restricts who may publish on its key. Keelson guards who connects a stream, not who publishes on it.
+
 ## 2. PUBSUB - Publish- Subscribe messaging
 
 ### 2.1 Specific key-space design
@@ -273,7 +289,7 @@ The main design principles behind this scheme are:
 
 A subject fixes the meaning of a value; `source_id` carries its origin and referent. Values that differ in meaning are different subjects. Everything published on one subject is interchangeable in meaning, though it may differ in quality. An ordered heading and a measured heading are the same data with a different meaning, so they are two subjects: a setpoint published on the measurement's subject would read as a perfect, noise-free sensor.
 
-The setpoint's subject is **`<measurement subject>_setpoint`**: a controller's active reference value for that measurement, published by the executor — the controller holding the reference in force — never by a client of the RPC that ordered it. Same type, unit and sign as the measurement; the suffix follows the unit (`thrust_pct` / `thrust_pct_setpoint`). No other suffixes by analogy.
+The setpoint's subject is **`<measurement subject>_setpoint`**: a controller's active reference value for that measurement, published by the executor (§1, "Executors and acts") — the controller holding the reference in force — never by a client of the RPC that ordered it. Same type, unit and sign as the measurement; the suffix follows the unit (`thrust_pct` / `thrust_pct_setpoint`). No other suffixes by analogy.
 
 The executor MUST republish a setpoint at a regular rate, unchanged or not, while it is in force, and MUST stop when it no longer is: an autopilot in standby holds no heading and publishes none. A consumer MUST treat a setpoint it has not heard within its own staleness limit as no setpoint. Silence does not say why — standby, a stalled executor or a lost link — and a consumer that needs to know reads the executor's presence (§5.1) and its mode. The subject's liveliness token stays up throughout, declaring capability as on any other subject (§5.2).
 
@@ -517,6 +533,20 @@ Such a call MUST be issued with `QueryTarget.ALL` and `ConsolidationMode.NONE`. 
 The caller collects replies until its own timeout. A responder may reply only after acting, so the timeout bounds which replies the caller sees, not what the responders do. Each reply's key names the source that answered. To tell which sources did not answer, the caller compares the repliers with the interface's liveliness tokens (§3.5). A missing reply is a fault to surface, as in §3.6.
 
 The first user is `emergency_stop/v1` (`protocols/emergency_stop.yaml`), whose callers SHOULD wait at least 5 s.
+
+### 3.8 The RPC attachment
+
+A caller MAY attach a map of string keys to string values to any RPC query, serialized in the zenoh-ext format:
+
+| Binding | Write | Read |
+| --- | --- | --- |
+| Python | `zenoh.ext.z_serialize(dict)` (`keelson.scaffolding.encode_rpc_attachment`) | `zenoh.ext.z_deserialize(dict[str, str], …)` (`RpcOp.attachment`) |
+| TypeScript | `zserialize(map, ZS.map(ZS.string(), ZS.string()))` from `@eclipse-zenoh/zenoh-ts/ext` | `zdeserialize(ZD.map(ZD.string(), ZD.string()), …)` |
+| Rust | `zenoh_ext::z_serialize(&HashMap<String, String>)` | `zenoh_ext::z_deserialize::<HashMap<String, String>>` |
+
+Keys are defined by this section. A server MUST ignore keys it does not know, and MUST treat an attachment it cannot decode as no attachment. The attachment is not recorded: storages and recorders drop it, so whatever must be on record goes in the events a protocol publishes.
+
+**`caller`**: who makes the call, written `{id}@{location}` (`carl@roc2`, `nav@onboard`), each part a snake_case key chunk. It is a claim: Zenoh does not tell a queryable who sent a query, and keelson does not authenticate it. A server SHOULD log it (`serve_rpc` does). A procedure that restricts who may call it MUST refuse a call without it. Authentication, when added, is a further key.
 
 ## 4. Message definition specification
 

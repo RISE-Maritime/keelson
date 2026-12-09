@@ -24,6 +24,10 @@ Connector-specific context (session, args, a device proxy, ...) is bound
 with :func:`functools.partial` or closures; the dispatcher itself is
 context-free.
 
+Callers may attach a string map to a query (protocol-specification.md §3.8);
+the dispatcher decodes it into :attr:`RpcOp.attachment`, and
+:attr:`RpcOp.caller` names who claims to be calling.
+
 Threading: zenoh-python runs each queryable's callback on its own dedicated
 thread, so different procedures execute concurrently while calls to the
 same procedure serialise. Long-running handlers therefore never block
@@ -33,7 +37,10 @@ telemetry, but must still be thread-safe against each other.
 import logging
 import time
 import traceback
+from types import MappingProxyType
 from typing import Any, Callable, Mapping, NamedTuple, Optional
+
+import zenoh.ext
 
 import keelson
 from keelson.interfaces.ErrorResponse_pb2 import ErrorResponse
@@ -74,6 +81,29 @@ class ReplyTracker:
         return getattr(self._query, name)
 
 
+_NO_ATTACHMENT: Mapping[str, str] = MappingProxyType({})
+
+
+def encode_rpc_attachment(attachment: Mapping[str, str]) -> bytes:
+    """Serialize an RPC attachment (§3.8): a map of string keys to string
+    values in the zenoh-ext format, readable from every Zenoh binding."""
+    return bytes(zenoh.ext.z_serialize(dict(attachment)).to_bytes())
+
+
+def decode_rpc_attachment(data) -> Mapping[str, str]:
+    """Decode an RPC attachment (``zenoh.ZBytes``, bytes or ``None``). An
+    absent or undecodable attachment is an empty map (§3.8)."""
+    if data is None:
+        return _NO_ATTACHMENT
+    try:
+        if isinstance(data, (bytes, bytearray)):
+            data = zenoh.ZBytes(bytes(data))
+        return MappingProxyType(zenoh.ext.z_deserialize(dict[str, str], data))
+    except Exception:
+        logger.debug("Undecodable RPC attachment; treated as none", exc_info=True)
+        return _NO_ATTACHMENT
+
+
 class RpcOp(NamedTuple):
     """One in-flight RPC call, as seen by a handler."""
 
@@ -81,6 +111,14 @@ class RpcOp(NamedTuple):
     procedure: str
     reply_key: str
     request_bytes: bytes
+    # The decoded RPC attachment (§3.8); empty when absent or undecodable.
+    attachment: Mapping[str, str] = _NO_ATTACHMENT
+
+    @property
+    def caller(self) -> Optional[str]:
+        """Who claims to make the call (``"{id}@{location}"``), or None. A
+        claim: nothing authenticates it."""
+        return self.attachment.get(keelson.ATTACHMENT_CALLER)
 
     def reply_ok(self, response=b"") -> None:
         """Reply successfully with ``response`` (a protobuf message or
@@ -113,6 +151,18 @@ def reply_err(
         logger.exception("Failed to reply_err on RPC")
 
 
+def _by(attachment: Mapping[str, str]) -> str:
+    """Audit-log suffix naming the caller (and any other attachment keys)."""
+    if not attachment:
+        return ""
+    caller = attachment.get(keelson.ATTACHMENT_CALLER)
+    others = {k: v for k, v in attachment.items() if k != keelson.ATTACHMENT_CALLER}
+    text = f" by {caller}" if caller is not None else ""
+    if others:
+        text += f" {others}"
+    return text
+
+
 def _make_dispatcher(
     procedure: str,
     reply_key: str,
@@ -134,7 +184,11 @@ def _make_dispatcher(
                 summary = "<unparseable>"
         else:
             summary = ""
-        log.info("[RPC] %s(%s) called", procedure, summary)
+        try:
+            attachment = decode_rpc_attachment(query.attachment)
+        except Exception:
+            attachment = _NO_ATTACHMENT
+        log.info("[RPC] %s(%s) called%s", procedure, summary, _by(attachment))
 
         tracker = ReplyTracker(query)
         op = RpcOp(
@@ -142,6 +196,7 @@ def _make_dispatcher(
             procedure=procedure,
             reply_key=reply_key,
             request_bytes=request_bytes,
+            attachment=attachment,
         )
         t0 = time.perf_counter()
         try:
