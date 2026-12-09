@@ -58,6 +58,7 @@ Application scaffolding subpackage. Exports in `scaffolding/__init__.py`:
 | `exceptions.py` | `suppress_exception()` |
 | `logging.py` | `setup_logging()` |
 | `configurable.py` | `make_configurable()` (serves `configurable/v1` via `serve_rpc`) |
+| `emergency_stop.py` | `EmergencyStopLatch` (executor side of `emergency_stop/v1`: latch, `guard()` for acts, `emergency_stop_state` publishing), `LatchMismatch` |
 | `qos_zenoh.py` | `declare_publisher()`, `declare_publisher_for_subject()`, `zenoh_publisher_kwargs()` |
 
 `qos_zenoh.py` is the zenoh adapter for `keelson.qos`: prefer

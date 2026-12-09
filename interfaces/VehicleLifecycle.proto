@@ -55,6 +55,10 @@ message SetModeResponse {
 // Trigger emergency stop -- forces motor outputs off and disarms. Calling
 // this RPC at all is the signal; there is no "stop=false".
 //
+// LEGACY: use the `emergency_stop/v1` interface (EmergencyStop.proto), which
+// reaches every executor in one call and can be reset. An executor that serves
+// both feeds this procedure into the same latch.
+//
 // The MAVLink mapping is vehicle-class dependent: ground rovers and
 // surface boats run ArduPilot Rover firmware, which does not implement
 // flight termination, so they are force-disarmed via

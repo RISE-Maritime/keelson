@@ -1,0 +1,168 @@
+# Protocol specification — see docs/protocol-specification.md §8.
+# Source of truth for docs/protocols/emergency_stop.md (generated).
+
+name: emergency_stop
+title: Emergency stop
+status: proposed
+
+purpose: |
+  Stop every executor on an entity at once, and let each one say that it has
+  stopped. Anyone may stop. There is no supervisor in the path: the STOP goes
+  straight to the executors, because they are in the path anyway, and an extra
+  process would add a point of failure without protecting against anything an
+  executor's own failure does not already defeat. Protection against a hung
+  executor is a hardware cut, outside keelson.
+
+  **One call, one reply per executor.** Every executor that drives equipment
+  serves `emergency_stop/v1`. The stopper calls `stop` on a wildcard responder
+  (§3.7), so it needs no list of executors, and each executor's reply is its
+  confirmation. The interface's liveliness tokens list the executors that
+  should have answered.
+
+  **A latch, not an order.** A STOP latches the executor: it cuts its outputs
+  (propulsion off, every stream connection removed) and refuses every act until
+  a RESET that names the latched STOP. The vessel is stopped if any executor
+  reports LATCHED; there is no vessel-wide stop state and nobody computes one
+  on the bus.
+
+  **A stop never changes who controls what.** After a RESET the owner is still
+  the owner and must reconnect its streams; nothing resumes by itself.
+
+  Payload: `EmergencyStopState` (`messages/payloads/EmergencyStopState.proto`).
+  Interface: `emergency_stop/v1` (`interfaces/EmergencyStop.proto`). Executor
+  helper: `keelson.scaffolding.EmergencyStopLatch`. Reference implementation:
+  `connectors/mavlink` (`mavlink2keelson`), which also feeds its legacy
+  `vehicle_lifecycle/v1` `emergency_stop` into the same latch.
+
+roles:
+  stopper:
+    description: >
+      Anyone: an operator station, a hardware button bridge, an automation that
+      gives up. Calls `stop` on every executor and shows each one's reply.
+  executor:
+    description: >
+      A source that drives equipment. Serves `emergency_stop/v1`, holds the
+      latch, cuts its outputs, refuses acts while latched, and publishes its
+      state.
+  resetter:
+    description: >
+      Whoever clears a stop. Ungated for now; a `may_reset` list comes with the
+      caller attachment (#486).
+  observer:
+    description: A display, the claim graph, a recorder. Reads every executor's state.
+    reads: [emergency_stop_state]
+
+keys:
+  - subject: emergency_stop_state
+    payload: keelson.EmergencyStopState
+    key: "{producer}"
+    shape: instance
+    storage: latest
+    rate: on every change and every snapshot period (5 s by default)
+
+key_notes: |
+  `{producer}` is the executor's own source_id (`mav/0`). Observers subscribe to
+  `emergency_stop_state/**` to see every executor on an entity.
+
+  The stop itself is not a subject. It is a call on
+  `{base_path}/@v0/{entity_id}/@rpc/emergency_stop/v1/stop/**` with
+  `QueryTarget.ALL` and `ConsolidationMode.NONE` (§3.7).
+
+actions:
+  stop:
+    by: stopper
+    rpc: emergency_stop/v1
+    note: >
+      On every executor at once, with a caller-chosen non-empty `request_id`.
+      Each executor replies with its state after the call.
+  latch:
+    by: executor
+    publish: emergency_stop_state
+    sets: {state: STATE_LATCHED}
+    note: >
+      Latch first, then cut: acts are refused from this moment, even while the
+      cut is still in progress. A STOP while latched keeps the latch and makes
+      its `request_id` the latched one; the cut is not repeated.
+  refuse_act:
+    by: executor
+    rpc: {class: act}
+    note: >
+      Every procedure that changes what the executor does is refused with
+      `ErrorResponse` INVALID_STATE while latched: the executor's own
+      interfaces, whatever they are. Reads are served.
+  reset:
+    by: resetter
+    rpc: emergency_stop/v1
+    note: >
+      Names the latched STOP. Refused with INVALID_STATE if a different STOP is
+      latched, so a RESET sent before a newer STOP cannot clear it.
+  clear:
+    by: executor
+    publish: emergency_stop_state
+    sets: {state: STATE_CLEAR}
+    note: Connections are not restored. The owner reconnects.
+  snapshot:
+    by: executor
+    publish: emergency_stop_state
+    note: The unchanged state, every snapshot period.
+
+lifecycle:
+  - subject: emergency_stop_state
+    payload: keelson.EmergencyStopState
+    states:
+      - name: clear
+        field: state
+        is: STATE_CLEAR
+      - name: latched
+        field: state
+        is: STATE_LATCHED
+    transitions:
+      - {to: clear, action: clear, note: "At start-up, and after a matching RESET."}
+      - {from: clear, to: latched, action: latch}
+      - {from: latched, to: latched, action: latch, note: "A newer STOP becomes the latched one."}
+      - {from: latched, to: clear, action: clear}
+
+flows:
+  stop_everything:
+    description: A stopper stops every executor and sees each confirm.
+    steps:
+      - {action: stop}
+      - {action: latch, role: executor, note: "Each executor, independently; its reply carries the state."}
+      - {action: refuse_act, role: executor, note: "Until reset."}
+  reset:
+    description: The stop is cleared executor by executor; nothing resumes by itself.
+    steps:
+      - {action: reset, note: "With the latched request_id, read from the replies or the state."}
+      - {action: clear, role: executor}
+  late_reset_refused:
+    description: A RESET for an earlier STOP does not clear a newer one.
+    steps:
+      - {action: stop, note: "request_id s-1."}
+      - {action: stop, note: "request_id s-2, from another stopper; the latch now names s-2."}
+      - {action: reset, note: "Naming s-1: refused, INVALID_STATE. The executor stays latched."}
+
+invariants:
+  - Anyone may stop. `stop` is never gated.
+  - The executor is the only writer of its `emergency_stop_state`.
+  - The latch is set before the cut starts, and acts are refused from that moment.
+  - A RESET clears only the STOP it names.
+  - A stop never changes who controls what, and a RESET never reconnects a stream.
+  - The vessel is stopped if any executor is latched. No process publishes a vessel-wide stop state.
+  - The proto default (`STATE_UNSPECIFIED`) is never a state.
+
+not_solved: |
+  **Executors not reachable at the moment of the STOP** (disconnected,
+  restarting) do not latch. The stopper sees their reply missing against the
+  liveliness tokens; the remedy is the hardware cut.
+
+  **The latch is not kept across an executor restart.** Deferred until seen in
+  testing.
+
+  **Who may reset.** Ungated until the caller attachment (#486) gives
+  executors a `may_reset` list.
+
+  **Authentication** of callers (#383).
+
+  **A second controller of the same equipment** (another ground station, an RC
+  transmitter) can re-arm the autopilot behind the executor's back. One
+  executor per physical resource is a deployment rule.

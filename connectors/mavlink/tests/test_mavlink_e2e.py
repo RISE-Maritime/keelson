@@ -27,7 +27,7 @@ from mcap.reader import make_reader
 from pymavlink import mavutil
 from pymavlink.dialects.v20 import ardupilotmega as m
 
-from keelson import construct_pubsub_key, construct_rpc_key, enclose
+from keelson import construct_pubsub_key, construct_rpc_key, enclose, uncover
 from keelson.payloads.Primitives_pb2 import (
     TimestampedBool,
     TimestampedFloat,
@@ -2265,5 +2265,98 @@ def test_sitl_set_cruise_speed_round_trips(
                     f"raw_autopilot_result={resp.raw_autopilot_result} — "
                     "ArduPilot didn't return a MAV_RESULT"
                 )
+        finally:
+            mav_proc.stop()
+
+
+@pytest.mark.e2e
+@sitl_required
+def test_sitl_emergency_stop_latches_and_reset_clears(
+    connector_process_factory, temp_dir, zenoh_endpoints
+):
+    """emergency_stop/v1 end to end: arm, stop on a wildcard responder,
+    the rover disarms and arm is refused while latched; reset with the
+    latched request_id and arm works again."""
+    from keelson.interfaces.EmergencyStop_pb2 import ResetRequest, StopRequest
+    from keelson.payloads.EmergencyStopState_pb2 import EmergencyStopState
+
+    sitl_dir = temp_dir / "sitl"
+    sitl_dir.mkdir()
+    extra_params = temp_dir / "test_overrides.parm"
+    extra_params.write_text(
+        "ARMING_CHECK 0\n"
+        "DISARM_DELAY 0\n"
+        "FS_GCS_ENABLE 0\n"
+        "FS_THR_ENABLE 0\n"
+        "SYSID_MYGCS 254\n"
+    )
+    instance = _free_sitl_instance()
+
+    def _arm(session):
+        key = construct_rpc_key(
+            "test", "drone-1", "vehicle_lifecycle", "v1", "arm", "mav/0"
+        )
+        resp = ArmResponse()
+        resp.ParseFromString(
+            _rpc_call(session, key, ArmRequest(arm=True).SerializeToString())
+        )
+        return resp
+
+    def _stop_all(session, procedure, request):
+        replies = list(
+            session.get(
+                f"test/@v0/drone-1/@rpc/emergency_stop/v1/{procedure}/**",
+                payload=request.SerializeToString(),
+                target=zenoh.QueryTarget.ALL,
+                consolidation=zenoh.ConsolidationMode.NONE,
+                timeout=5.0,
+            )
+        )
+        states = []
+        for reply in replies:
+            assert reply.ok is not None
+            state = EmergencyStopState()
+            state.ParseFromString(bytes(reply.ok.payload.to_bytes()))
+            states.append(state)
+        return states
+
+    with _sitl_rover(sitl_dir, instance, extra_param_file=extra_params) as port:
+        mav_proc = _start_sitl_connector(
+            connector_process_factory,
+            zenoh_endpoints,
+            port,
+            listen_endpoint=zenoh_endpoints["listen"],
+        )
+        try:
+            with _open_test_zenoh_session(zenoh_endpoints) as session:
+                armed = []
+                sub = session.declare_subscriber(
+                    construct_pubsub_key("test", "drone-1", "vehicle_armed", "mav/0"),
+                    lambda s: armed.append(
+                        TimestampedBool.FromString(
+                            uncover(s.payload.to_bytes())[2]
+                        ).value
+                    ),
+                )
+                _wait_for_connector_ready(zenoh_endpoints, mav_proc)
+
+                from keelson.interfaces.VehicleCommon_pb2 import CommandResult as _CR
+
+                assert _arm(session).result == _CR.COMMAND_RESULT_ACCEPTED
+                time.sleep(2)
+                assert armed and armed[-1] is True
+
+                states = _stop_all(session, "stop", StopRequest(request_id="s-1"))
+                assert [s.state for s in states] == [EmergencyStopState.STATE_LATCHED]
+                time.sleep(2)
+                assert armed[-1] is False
+
+                with pytest.raises(RuntimeError, match="emergency stop latched"):
+                    _arm(session)
+
+                states = _stop_all(session, "reset", ResetRequest(request_id="s-1"))
+                assert [s.state for s in states] == [EmergencyStopState.STATE_CLEAR]
+                assert _arm(session).result == _CR.COMMAND_RESULT_ACCEPTED
+                sub.undeclare()
         finally:
             mav_proc.stop()

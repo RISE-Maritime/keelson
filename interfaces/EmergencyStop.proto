@@ -1,0 +1,46 @@
+syntax = "proto3";
+
+package keelson.interfaces.emergency_stop;
+
+import "EmergencyStopState.proto";
+
+// Emergency stop of every executor on an entity.
+//
+// Every executor that drives equipment serves this interface. A stopper calls
+// `stop` on a wildcard responder,
+//
+//   {base_path}/@v0/{entity_id}/@rpc/emergency_stop/v1/stop/**
+//
+// with QueryTarget.ALL and ConsolidationMode.NONE (protocol-specification.md
+// §3.7), and gets one reply per executor. The interface's liveliness tokens
+// list the executors that should have answered.
+//
+// Rules (protocols/emergency_stop.yaml):
+// - Anyone may stop. There is no gate and no supervisor in the path.
+// - `stop` latches at once, then the executor cuts its outputs (propulsion
+//   off, every stream connection removed). While latched the executor refuses
+//   every act with ErrorResponse INVALID_STATE; reads are still served.
+// - A `stop` while latched keeps the latch and records its request_id as the
+//   latched STOP. Repeating the same request_id changes nothing.
+// - `reset` clears the latch only if it names the latched STOP; otherwise
+//   ErrorResponse INVALID_STATE. A reset while clear succeeds and changes
+//   nothing. Connections are not restored: whoever drives must reconnect.
+// - The latch is not kept across an executor restart.
+//
+// Both procedures reply with the executor's state after the call, which it
+// also publishes on `emergency_stop_state/{source_id}`.
+
+message StopRequest {
+  // Chosen by the caller, non-empty. Unique per STOP.
+  string request_id = 1;
+}
+
+message ResetRequest {
+  // The request_id of the STOP being cleared.
+  string request_id = 1;
+}
+
+service EmergencyStop {
+  rpc stop(StopRequest) returns (keelson.EmergencyStopState);
+  rpc reset(ResetRequest) returns (keelson.EmergencyStopState);
+}

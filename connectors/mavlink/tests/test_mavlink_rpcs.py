@@ -628,6 +628,60 @@ class TestEmergencyStop:
         assert "force-disarm" in resp.detail
 
 
+class TestEmergencyStopLatch:
+    """emergency_stop/v1 latch wiring: acts guarded, reads served, the legacy
+    RPC feeding the same latch and the cut dropping every axis connection."""
+
+    def _latch(self, mav, args, control_axis_state):
+        latch = mavlink2keelson.EmergencyStopLatch(
+            MagicMock(),
+            base_path="r",
+            entity_id="e",
+            source_id="mav/0",
+            cut=mavlink2keelson._make_estop_cut(mav, args, 0, control_axis_state),
+        )
+        args._estop = latch
+        return latch
+
+    def test_acts_refused_and_reads_served_while_latched(self):
+        mav = _mock_mav()
+        args = _args()
+        latch = self._latch(mav, args, MagicMock())
+        handlers = mavlink2keelson._build_rpc_handlers(
+            {"arm": MagicMock(), "get_param": MagicMock()}, mav, args, 0, latch
+        )
+        latch.trigger("s-1")
+
+        act = _make_op(EmergencyStopRequest(), "arm")
+        handlers["arm"](act)
+        act.query.reply_err.assert_called_once()
+        err = ErrorResponse()
+        err.ParseFromString(act.query.reply_err.call_args.args[0])
+        assert err.code == ErrorResponse.Code.INVALID_STATE
+
+        read = _make_op(EmergencyStopRequest(), "get_param")
+        handlers["get_param"](read)
+        read.query.reply_err.assert_not_called()
+
+    def test_legacy_rpc_latches_and_drops_axis_connections(self):
+        mav = _mock_mav()
+        args = _args(vehicle_type=mavlink_dialect.MAV_TYPE_SURFACE_BOAT)
+        axes = MagicMock()
+        latch = self._latch(mav, args, axes)
+
+        op = _make_op(EmergencyStopRequest(), "emergency_stop")
+        mavlink2keelson._handle_emergency_stop(mav, args, op, 0)
+
+        assert latch.latched
+        axes.set_mapping.assert_called_once()
+        assert len(axes.set_mapping.call_args.args[0].axes) == 0
+        call = mav.mav.command_long_send.call_args.args
+        assert call[2] == mavlink_dialect.MAV_CMD_COMPONENT_ARM_DISARM
+        resp = EmergencyStopResponse()
+        resp.ParseFromString(op.query.reply.call_args.args[1])
+        assert "force-disarm" in resp.detail
+
+
 class TestSaveParams:
     def test_sends_preflight_storage(self):
         mav = _mock_mav()

@@ -569,7 +569,9 @@ connector understood the request and asked the autopilot" → typed response;
 | `VehicleNavigation` | `vehicle_navigation/v1` | `set_steering_order` | `SetSteeringOrderRequest` → `SetSteeringOrderResponse` |
 | `VehicleLifecycle` | `vehicle_lifecycle/v1` | `arm` | `ArmRequest` → `ArmResponse` |
 | `VehicleLifecycle` | `vehicle_lifecycle/v1` | `set_mode` | `SetModeRequest` → `SetModeResponse` (adds `mode_actual`) |
-| `VehicleLifecycle` | `vehicle_lifecycle/v1` | `emergency_stop` | `EmergencyStopRequest` → `EmergencyStopResponse` |
+| `VehicleLifecycle` | `vehicle_lifecycle/v1` | `emergency_stop` | `EmergencyStopRequest` → `EmergencyStopResponse` (legacy; latches, see below) |
+| `EmergencyStop` | `emergency_stop/v1` | `stop` | `StopRequest` → `EmergencyStopState` |
+| `EmergencyStop` | `emergency_stop/v1` | `reset` | `ResetRequest` → `EmergencyStopState` |
 | `VehicleLifecycle` | `vehicle_lifecycle/v1` | `save_params` | `SaveParamsRequest` → `SaveParamsResponse` |
 | `VehicleMission` | `vehicle_mission/v1` | `upload_mission` | `Mission` → `MissionUploadResponse` |
 | `VehicleMission` | `vehicle_mission/v1` | `download_mission` | `google.protobuf.Empty` → `Mission` |
@@ -672,7 +674,18 @@ socket; RPC handlers cannot stall telemetry.
   `MAV_CMD_DO_FLIGHTTERMINATION`. The connector picks the mapping from the
   vehicle's `MAV_TYPE`, captured from its first HEARTBEAT — so on
   rover/boat the RPC actually stops the vehicle instead of returning a
-  silent `UNSUPPORTED`.
+  silent `UNSUPPORTED`. It is legacy: it feeds the same latch as
+  `emergency_stop/v1`.
+- **`emergency_stop/v1` `stop` / `reset`** — the latch
+  (`protocols/emergency_stop.yaml`). `stop` drops every control-axis
+  connection, then cuts the outputs as above. While latched every procedure
+  except `get_param`, `list_params`, `download_mission`,
+  `get_control_mapping` and the legacy `emergency_stop` is refused with
+  `ErrorResponse` `INVALID_STATE`. `reset` must name the latched
+  `request_id`; mappings are not restored. The state is published on
+  `emergency_stop_state/{source_id}` on every change and every 5 s. A stopper
+  calls `stop` on `.../@rpc/emergency_stop/v1/stop/**` with
+  `QueryTarget.ALL` to reach every executor at once.
 - **`save_params`** — persists in-memory params to non-volatile storage.
   Maps onto `MAV_CMD_PREFLIGHT_STORAGE`. **No-op on ArduPilot:** ArduPilot
   persists every `set_param` write to storage immediately, so the bulk
