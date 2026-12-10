@@ -63,8 +63,11 @@ Review it against the rules there:
   a STOP removes connections made by acts and gates the outputs, while
   config connections stay.
 
-Callers name themselves with the `caller` RPC attachment (§3.8);
-`serve_rpc` decodes it into `RpcOp.caller` and logs it.
+Callers name themselves with the `caller` RPC attachment (§3.8): their own
+`{entity_id}/{source_id}`, built with `keelson.caller_attachment(args.entity_id,
+args.source_id, operator)`. `serve_rpc` decodes it into `RpcOp.caller` (None
+when invalid) and `RpcOp.operator`, and logs both. Rank and permission lists
+name entities or entity/sources, matched with `keelson.caller_matches`.
 
 ### Pub/sub vs RPC: pick by data shape, not by convenience
 

@@ -130,8 +130,9 @@ def invoke_procedure(
     ``ErrorResponse`` raises :class:`RpcError`.
 
     ``attachment`` is sent as the RPC attachment (protocol-specification.md
-    §3.8), e.g. ``{keelson.ATTACHMENT_CALLER: "carl@roc2"}``. New keys need no
-    new parameter.
+    §3.8), e.g. ``keelson.caller_attachment(entity_id, source_id, "carl")``.
+    New keys need no new parameter. A ``caller`` that is not a valid
+    ``{entity_id}/{source_id}`` raises ``ValueError`` before anything is sent.
     """
     from keelson.interfaces.ErrorResponse_pb2 import ErrorResponse
 
@@ -150,6 +151,10 @@ def invoke_procedure(
         get_kwargs["timeout"] = timeout
     if attachment:
         from keelson.scaffolding.rpc import encode_rpc_attachment
+
+        caller = attachment.get(keelson.ATTACHMENT_CALLER)
+        if caller is not None and not keelson.is_valid_caller(caller):
+            raise ValueError(f"not a valid caller identity: {caller!r}")
 
         get_kwargs["attachment"] = encode_rpc_attachment(attachment)
 

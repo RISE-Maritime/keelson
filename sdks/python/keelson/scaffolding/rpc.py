@@ -122,9 +122,15 @@ class RpcOp(NamedTuple):
 
     @property
     def caller(self) -> Optional[str]:
-        """Who claims to make the call (``"{id}@{location}"``), or None. A
-        claim: nothing authenticates it."""
-        return self.attachment.get(keelson.ATTACHMENT_CALLER)
+        """The calling process (``"{entity_id}/{source_id}"``), or None when
+        absent or not a valid identity. A claim: nothing authenticates it."""
+        caller = self.attachment.get(keelson.ATTACHMENT_CALLER)
+        return caller if keelson.is_valid_caller(caller) else None
+
+    @property
+    def operator(self) -> Optional[str]:
+        """The person at the caller, for the audit trail only, or None."""
+        return self.attachment.get(keelson.ATTACHMENT_OPERATOR) or None
 
     def reply_ok(self, response=b"") -> None:
         """Reply successfully with ``response`` (a protobuf message or
@@ -171,12 +177,14 @@ def _by(attachment: Mapping[str, str]) -> str:
     if not attachment:
         return ""
     caller = attachment.get(keelson.ATTACHMENT_CALLER)
+    operator = attachment.get(keelson.ATTACHMENT_OPERATOR)
+    named = (keelson.ATTACHMENT_CALLER, keelson.ATTACHMENT_OPERATOR)
     others = {
-        _printable(k): _printable(v)
-        for k, v in attachment.items()
-        if k != keelson.ATTACHMENT_CALLER
+        _printable(k): _printable(v) for k, v in attachment.items() if k not in named
     }
     text = f" by {_printable(caller)}" if caller is not None else ""
+    if operator:
+        text += f" ({_printable(operator)})"
     if others:
         text += f" {others}"
     return text

@@ -69,7 +69,7 @@ An **act** is an RPC call that changes what an executor does: making or removing
 1. Publishing is unrestricted. Nothing published has effect by itself.
 2. An executor MUST act on a stream only while a connection to it is in force.
 3. A connection is made in one of two ways only: by deployment config read at startup, or by an act. An executor MUST NOT make one by itself: no default subscriptions, no discovery, no wildcards. Config is a connection made by whoever deploys the vessel, fixed for the life of the process.
-4. An executor SHOULD publish the connections in force, on change and at a regular rate, so that recordings show what was driving it. The subject that carries them comes with control ownership (#485); this becomes a MUST then.
+4. An executor SHOULD publish the connections in force that drive its outputs, on change and at a regular rate, so that recordings show what was driving it. Connections that only inform a control system (sensor injection) are exempt. The subject that carries them comes with control ownership (#485); this becomes a MUST then.
 5. An executor MAY restrict who may perform an act, by the `caller` attachment (§3.8). The emergency stop MUST NOT be restricted. Other emergency acts that steer (crash stop and similar manoeuvres) are orders like any other, and MAY be restricted.
 6. Every executor MUST serve `emergency_stop/v1` (`protocols/emergency_stop.yaml`). On STOP it latches, removes every connection made by an act, cuts its outputs and publishes its stop state. Connections made by config stay (rule 3), but while latched its output gate keeps anything they carry from reaching the cut outputs. RESET restores nothing: connections made by an act are made again by an act, and those made by config act again.
 7. A stream connected to an executor is trusted as named. Where that is not enough, a static Zenoh ACL on `put` restricts who may publish on its key. Keelson guards who connects a stream, not who publishes on it.
@@ -540,13 +540,15 @@ A caller MAY attach a map of string keys to string values to any RPC query, seri
 
 | Binding | Write | Read |
 | --- | --- | --- |
-| Python | `zenoh.ext.z_serialize(dict)` (`keelson.scaffolding.encode_rpc_attachment`) | `zenoh.ext.z_deserialize(dict[str, str], …)` (`RpcOp.attachment`) |
+| Python | `zenoh.ext.z_serialize(dict)` (`keelson.scaffolding.encode_rpc_attachment`, map from `keelson.caller_attachment`) | `zenoh.ext.z_deserialize(dict[str, str], …)` (`RpcOp.attachment`) |
 | TypeScript | `zserialize(map, ZS.map(ZS.string(), ZS.string()))` from `@eclipse-zenoh/zenoh-ts/ext` | `zdeserialize(ZD.map(ZD.string(), ZD.string()), …)` |
 | Rust | `zenoh_ext::z_serialize(&HashMap<String, String>)` | `zenoh_ext::z_deserialize::<HashMap<String, String>>` |
 
 Keys are defined by this section. A server MUST ignore keys it does not know, and MUST treat an attachment it cannot decode as no attachment. The attachment is not recorded: storages and recorders drop it, so whatever must be on record goes in the events a protocol publishes.
 
-**`caller`**: who makes the call, written `{id}@{location}` (`carl@roc2`, `nav@onboard`): exactly one `@`, both parts non-empty and free of `/` and `@`. `{location}` is where the caller sits, an `entity_id` where it has one (§1). It is a claim: Zenoh does not tell a queryable who sent a query, and keelson does not authenticate it. A server SHOULD log it (`serve_rpc` does). A procedure that restricts who may call it MUST refuse a call without it, or from a caller it does not allow, with `ErrorResponse` `PERMISSION_DENIED`. Authentication, when added, is a further key.
+**`caller`**: the calling process's own keelson identity, `{entity_id}/{source_id}` (`roc-gbg/console/2`, `sv-aurora/nav`): at least two chunks, each of lowercase letters, digits, `_`, `-` and `.`. Valid callers are the entities and sources of the realm: there is no other list of them. A server that allows or ranks callers names an entity or an entity/source in its lists and matches chunk by chunk, as keys are matched: the entry `roc-gbg` covers `roc-gbg/console/2`, but not `roc-gbg2/console/2`. A value that is not a valid identity is treated as no caller. It is a claim: Zenoh does not tell a queryable who sent a query, and keelson does not authenticate it. A server SHOULD log it (`serve_rpc` does). A procedure that restricts who may call it MUST refuse a call without it, or from a caller it does not allow, with `ErrorResponse` `PERMISSION_DENIED`. Authentication, when added, attests the same identity.
+
+**`operator`**: the person at the caller (`carl`), for the audit trail. Optional. A server MUST NOT grant or refuse anything on it: authority sits with the station, and persons at one station share it.
 
 ## 4. Message definition specification
 

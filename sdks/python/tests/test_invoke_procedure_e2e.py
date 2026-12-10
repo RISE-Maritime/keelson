@@ -100,9 +100,9 @@ def test_invoke_procedure_sends_the_attachment(session, replay_control_server):
         RESPONDER,
         request=SetSpeedRequest(speed=1.0),
         timeout=5.0,
-        attachment={keelson.ATTACHMENT_CALLER: "carl@roc2"},
+        attachment=keelson.caller_attachment("roc-gbg", "console/2", "carl"),
     )
-    assert replay_control_server["caller"] == "carl@roc2"
+    assert replay_control_server["caller"] == "roc-gbg/console/2"
 
 
 @pytest.mark.e2e

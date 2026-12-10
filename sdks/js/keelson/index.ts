@@ -21,11 +21,14 @@ const KEELSON_RPC_INTERFACE_LIVELINESS_KEY_FORMAT = KEELSON_BASE_KEY_FORMAT + "/
 //
 //   import { zserialize, ZS } from "@eclipse-zenoh/zenoh-ts/ext";
 //   const attachment = zserialize(
-//       new Map([[ATTACHMENT_CALLER, "carl@roc2"]]), ZS.map(ZS.string(), ZS.string()));
+//       new Map([[ATTACHMENT_CALLER, "roc-gbg/console/2"], [ATTACHMENT_OPERATOR, "carl"]]),
+//       ZS.map(ZS.string(), ZS.string()));
 //   session.get(key, { payload, attachment });
 
-/** Who makes the call: "{id}@{location}", e.g. "carl@roc2". A claim. */
+/** The calling process: "{entity_id}/{source_id}", e.g. "roc-gbg/console/2". A claim. */
 export const ATTACHMENT_CALLER = "caller";
+/** The person at the caller, e.g. "carl". Audit only: never grants or refuses. */
+export const ATTACHMENT_OPERATOR = "operator";
 
 // An interface version chunk is v{N} with N a positive integer.
 function isValidInterfaceVersion(version: string): boolean {
