@@ -137,6 +137,7 @@ from keelson.scaffolding import (
     GracefulShutdown,
     RpcOp,
     add_common_arguments,
+    check_exact_mapping,
     load_control_config,
     create_zenoh_config,
     declare_liveliness,
@@ -1528,16 +1529,12 @@ class ControlAxisState:
         """Replace the active mapping atomically. Validates axis names
         and channel availability; raises ValueError on unknown axes."""
         # Validate up-front so partial-apply isn't possible.
+        if self.ownership is not None:
+            # A control config requires one exact stream per axis.
+            check_exact_mapping(mapping)
         for axis_name, axis_cfg in mapping.axes.items():
-            if self.ownership is not None and (
-                not axis_cfg.subject
-                or not axis_cfg.source_id
-                or any(c in axis_cfg.source_id for c in "*$?#")
-            ):
-                raise ValueError(
-                    f"axis {axis_name!r}: a control config requires one exact "
-                    f"stream (subject and source_id, no wildcards)"
-                )
+            if not axis_cfg.subject:
+                raise ValueError(f"axis {axis_name!r} has empty subject")
             if axis_name not in RECOGNISED_AXES:
                 raise ValueError(
                     f"unknown axis {axis_name!r}; recognised: {sorted(RECOGNISED_AXES)}"
@@ -1549,16 +1546,52 @@ class ControlAxisState:
                     f"to be resolved (channel autodetect didn't run?)"
                 )
 
-        # Undeclare any current subscribers, then install new ones.
+        # Declare the new subscribers first, then swap the set in one step
+        # under the lock and undeclare the old ones: the emitter never sees
+        # a half-installed set, and a sample still queued for an old
+        # subscriber is dropped by _on_sample (bound to its runtime).
+        new_axes: dict[str, _AxisRuntime] = {}
+        try:
+            for axis_name, axis_cfg in mapping.axes.items():
+                entity_id = axis_cfg.entity_id or self._args.entity_id
+                subject = axis_cfg.subject
+                source_id = axis_cfg.source_id or "**"
+                key = keelson.construct_pubsub_key(
+                    self._args.realm,
+                    entity_id,
+                    subject,
+                    source_id,
+                )
+                logger.info(
+                    "control axis %s: subscribing to %s " "(unipolar=%s invert=%s)",
+                    axis_name,
+                    key,
+                    axis_cfg.unipolar,
+                    axis_cfg.invert,
+                )
+                runtime = _AxisRuntime(
+                    name=axis_name,
+                    config=ControlAxis(
+                        entity_id=entity_id,
+                        subject=subject,
+                        source_id=source_id,
+                        unipolar=axis_cfg.unipolar,
+                        invert=axis_cfg.invert,
+                    ),
+                    subscriber=None,
+                )
+                runtime.subscriber = self._session.declare_subscriber(
+                    key,
+                    lambda sample, _rt=runtime: self._on_sample(_rt, sample),
+                )
+                new_axes[axis_name] = runtime
+        except Exception:
+            self._undeclare(new_axes.values())
+            raise
+
         with self._lock:
-            for axis in self._axes.values():
-                try:
-                    axis.subscriber.undeclare()
-                except Exception:  # noqa: BLE001
-                    logger.exception(
-                        "Failed to undeclare axis %s subscriber", axis.name
-                    )
-            self._axes.clear()
+            old_axes = list(self._axes.values())
+            self._axes = new_axes
             self._min_interval_s = mapping.min_interval_s
             # proto3 0 = "unset" — substitute the connector default. There
             # is no way to express "no dead-man" by design; see the proto
@@ -1568,59 +1601,41 @@ class ControlAxisState:
                 if mapping.max_axis_age_s > 0
                 else _DEFAULT_MAX_AXIS_AGE_S
             )
-            if self.ownership is not None and mapping.max_axis_age_s > 0:
+            if self.ownership is not None and (
+                mapping.max_axis_age_s > 0 or mapping.min_interval_s > 0
+            ):
                 logger.info(
-                    "max_axis_age_s=%.2f ignored: the control config's "
-                    "stale_after_s applies",
+                    "max_axis_age_s=%.2f and min_interval_s=%.2f ignored: the "
+                    "control config's stale_after_s and the fixed-rate emitter "
+                    "apply",
                     mapping.max_axis_age_s,
+                    mapping.min_interval_s,
                 )
             self._last_emit_at = 0.0
             self._emitting = False
+        self._undeclare(old_axes)
 
-        for axis_name, axis_cfg in mapping.axes.items():
-            entity_id = axis_cfg.entity_id or self._args.entity_id
-            subject = axis_cfg.subject
-            source_id = axis_cfg.source_id or "**"
-            if not subject:
-                raise ValueError(f"axis {axis_name!r} has empty subject")
-            key = keelson.construct_pubsub_key(
-                self._args.realm,
-                entity_id,
-                subject,
-                source_id,
-            )
-            logger.info(
-                "control axis %s: subscribing to %s " "(unipolar=%s invert=%s)",
-                axis_name,
-                key,
-                axis_cfg.unipolar,
-                axis_cfg.invert,
-            )
-            normalised = ControlAxis(
-                entity_id=entity_id,
-                subject=subject,
-                source_id=source_id,
-                unipolar=axis_cfg.unipolar,
-                invert=axis_cfg.invert,
-            )
-            sub = self._session.declare_subscriber(
-                key,
-                lambda sample, _axis=axis_name: self._on_sample(_axis, sample),
-            )
-            with self._lock:
-                self._axes[axis_name] = _AxisRuntime(
-                    name=axis_name,
-                    config=normalised,
-                    subscriber=sub,
-                )
+    @staticmethod
+    def _undeclare(runtimes) -> None:
+        for axis in runtimes:
+            if axis.subscriber is None:
+                continue
+            try:
+                axis.subscriber.undeclare()
+            except Exception:  # noqa: BLE001
+                logger.exception("Failed to undeclare axis %s subscriber", axis.name)
 
     def get_mapping(self) -> ControlAxisMapping:
         # max_axis_age_s reflects the *effective* dead-man window — if
         # the caller set 0 to mean "default", the substituted 1.0 surfaces
         # here so the operator can see what's actually gating emission.
         with self._lock:
+            axes = {name: axis.config for name, axis in self._axes.items()}
+            if self.ownership is not None:
+                # Neither applies under a control config: report them unset.
+                return ControlAxisMapping(axes=axes)
             return ControlAxisMapping(
-                axes={name: axis.config for name, axis in self._axes.items()},
+                axes=axes,
                 min_interval_s=self._min_interval_s,
                 max_axis_age_s=self._max_axis_age_s,
             )
@@ -1673,17 +1688,25 @@ class ControlAxisState:
                 axis_cfg = group.axes[name]
                 state = ownership.axis_input(name, now)
                 runtime = self._axes.get(name)
-                if state == Input.INPUT_NONE or runtime is None:
+                if state == Input.INPUT_NONE:
                     self._outputs.pop(name, None)
                     continue
                 previous = self._outputs.get(name, 0.0)
+                if runtime is None:
+                    # Being swapped out: release the channel, keep the slew
+                    # memory in case it comes back.
+                    continue
                 if state == Input.INPUT_LIVE and runtime.last_value is not None:
                     target = _scale_axis_value(
                         runtime.last_value,
                         unipolar=runtime.config.unipolar,
                         invert=runtime.config.invert,
                     )
-                elif axis_cfg.on_stale == OnStale.ON_STALE_HOLD:
+                elif state == Input.INPUT_LIVE or (
+                    axis_cfg.on_stale == OnStale.ON_STALE_HOLD
+                ):
+                    # Live with no sample yet (a fresh connection): hold until
+                    # the first one, so a handover has no gap.
                     target = previous
                 else:
                     target = 0.0
@@ -1715,7 +1738,8 @@ class ControlAxisState:
         except Exception:  # noqa: BLE001
             logger.exception("Failed to send RC_CHANNELS_OVERRIDE")
 
-    def _on_sample(self, axis_name: str, sample: "zenoh.Sample") -> None:
+    def _on_sample(self, runtime: "_AxisRuntime", sample: "zenoh.Sample") -> None:
+        axis_name = runtime.name
         try:
             _, _, payload_bytes = keelson.uncover(bytes(sample.payload.to_bytes()))
             msg = TimestampedFloat()
@@ -1727,7 +1751,8 @@ class ControlAxisState:
         now = time.time()
         with self._lock:
             axis = self._axes.get(axis_name)
-            if axis is None:
+            if axis is not runtime:
+                # A sample still queued for a subscriber already swapped out.
                 return
             axis.last_value = float(msg.value)
             axis.last_received_at = now
@@ -4601,11 +4626,9 @@ def run(args: argparse.Namespace) -> int:
                 ),
                 log=logger,
             )
-            estop.serve()
-            args._estop = estop
-            control_axis_state.blocked = lambda: estop.latched
-
             if control_config is not None:
+                # Created before the latch serves, so its cut and the
+                # reset's may_reset gate see the ownership from the first call.
                 ownership = ControlOwnership(
                     session,
                     base_path=args.realm,
@@ -4616,11 +4639,17 @@ def run(args: argparse.Namespace) -> int:
                         mapping if mapping is not None else ControlAxisMapping()
                     ),
                     guard=estop.guard,
+                    latched=lambda: estop.latched,
                     log=logger,
                 )
                 control_axis_state.ownership = ownership
                 args._ownership = ownership
                 estop.may_reset = ownership.may_reset
+            estop.serve()
+            args._estop = estop
+            control_axis_state.blocked = lambda: estop.latched
+
+            if ownership is not None:
                 ownership.serve()
                 control_axis_state.start_emitter()
 

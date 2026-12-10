@@ -2265,3 +2265,89 @@ class TestControlOwnership:
         assert state.get_mapping().axes == {}
         assert ownership.state("motion").owner.caller == _ROC1
         assert ownership.state("motion").axes[0].source_key == ""
+
+
+class TestControlOwnershipRaces:
+    """The swap and the emitter under real threads (review of #489)."""
+
+    rig = TestControlOwnership.rig
+    _take = TestControlOwnership._take
+
+    def test_a_late_sample_from_the_old_stream_is_dropped(self, rig):
+        session, mav, args, state, ownership = rig
+        self._take(ownership, _ROC1, _axis_mapping(steering="joy/1"))
+        old_cb = session.declare_subscriber.call_args.args[1]
+        ownership.set_mapping("motion", _axis_mapping(steering="joy/2"), _ROC1)
+        ownership._last_sample.clear()
+        old_cb(_mock_sample(-100.0))
+        assert state._axes["steering"].last_value is None
+        assert "steering" not in ownership._last_sample
+
+    def test_a_swap_never_releases_or_jumps_the_output(self, rig):
+        import threading
+
+        session, mav, args, state, ownership = rig
+
+        def slow_declare(key, cb):
+            time.sleep(0.002)  # widen the swap window
+            return MagicMock()
+
+        session.declare_subscriber = MagicMock(side_effect=slow_declare)
+        self._take(ownership, _ROC1, _axis_mapping(steering="joy/1"))
+        session.declare_subscriber.call_args.args[1](_mock_sample(100.0))
+
+        stop = threading.Event()
+
+        def emit():
+            state._emit_last = time.monotonic()
+            while not stop.is_set():
+                state.emit_tick()
+                time.sleep(0.0005)
+
+        emitter = threading.Thread(target=emit)
+        emitter.start()
+        try:
+            for i in range(60):
+                ownership.set_mapping(
+                    "motion", _axis_mapping(steering=f"joy/{i % 2}"), _ROC1
+                )
+                session.declare_subscriber.call_args.args[1](_mock_sample(100.0))
+        finally:
+            stop.set()
+            emitter.join()
+
+        steering = [c.args[2] for c in mav.mav.rc_channels_override_send.call_args_list]
+        assert steering, "nothing emitted"
+        assert 0 not in steering, "a frame released the channel"
+        assert steering == sorted(steering), "the output jumped back"
+
+    def test_entity_and_subject_must_be_exact_too(self, rig, monkeypatch):
+        session, mav, args, state, ownership = rig
+        monkeypatch.setattr(
+            mavlink2keelson, "_confirmed_sysid_mygcs_mismatch", lambda *a: None
+        )
+        self._take(ownership, _ROC1)
+        for axis in (
+            _ControlAxis(subject="joystick_x_pct", entity_id="*", source_id="a"),
+            _ControlAxis(subject="**", source_id="a"),
+        ):
+            m = _ControlAxisMapping()
+            m.axes["steering"].CopyFrom(axis)
+            op = _with_caller(_make_op(m, "set_control_mapping"), _ROC1)
+            mavlink2keelson._handle_set_control_mapping(mav, args, op, 0)
+            err = ErrorResponse()
+            err.ParseFromString(op.query.reply_err.call_args.args[0])
+            assert err.code == ErrorResponse.Code.INVALID_ARGUMENT
+
+    def test_get_mapping_reports_no_dead_man_under_a_config(self, rig):
+        session, mav, args, state, ownership = rig
+        m = _axis_mapping(steering="joy/1")
+        m.max_axis_age_s = 3.0
+        m.min_interval_s = 0.2
+        self._take(ownership, _ROC1, m)
+        got = state.get_mapping()
+        assert got.max_axis_age_s == 0 and got.min_interval_s == 0
+
+    def test_the_deprecated_stop_is_never_gated(self, rig):
+        session, mav, args, state, ownership = rig
+        assert ownership.gate("vehicle_lifecycle/v1/emergency_stop", "h") == "h"

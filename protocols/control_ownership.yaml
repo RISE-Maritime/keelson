@@ -92,7 +92,9 @@ key_notes: |
           steering: {on_stale: neutral, stale_after_s: 0.5, slew_pct_per_s: 40}
           throttle: {on_stale: neutral, stale_after_s: 0.5, slew_pct_per_s: 20}
         procedures: [vehicle_control/v1/set_control_mapping, vehicle_navigation/v1/*,
-                     vehicle_mission/v1/*, vehicle_lifecycle/v1/arm, vehicle_lifecycle/v1/set_mode]
+                     vehicle_mission/v1/upload_mission, vehicle_mission/v1/clear_mission,
+                     vehicle_mission/v1/set_current_waypoint,
+                     vehicle_lifecycle/v1/arm, vehicle_lifecycle/v1/set_mode]
         fallback:
           after_s: 2.0
           owner: sv-aurora/nav       # or none, written out
@@ -250,9 +252,15 @@ invariants:
   - A transfer disconnects the old owner's streams and connects the new owner's in the same step.
   - Every axis has an explicit on_stale, and every group with axes an explicit fallback. An executor whose config lacks either does not start.
   - Anyone may send an emergency stop. It changes no ownership, and no transfer clears a stop.
+  - A stop removes the connections made by acts. The fallback mapping held by the fallback owner is config and stays, blocked by the output gate until the reset.
+  - No transfer is accepted while a stop is latched.
+  - An entry sits in one rank only.
   - Accepted orders survive a transfer unless their interface says otherwise.
 
 not_solved: |
+  **Restart.** Ownership is not kept across a restart of the executor: it
+  starts with nobody in control, and the first ranked requester is granted.
+
   **Identity.** Ranks match a `caller` claim; authentication is #383.
 
   **Ranks are per station.** Persons at stations of equal rank hand over by

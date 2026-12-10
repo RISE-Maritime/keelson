@@ -23,6 +23,7 @@ from .control_ownership import (
     ControlConfig,
     ControlConfigError,
     ControlOwnership,
+    check_exact_mapping,
     load_control_config,
 )
 from .emergency_stop import EmergencyStopLatch, LatchMismatch
@@ -66,6 +67,7 @@ __all__ = [
     "ControlConfig",
     "ControlConfigError",
     "ControlOwnership",
+    "check_exact_mapping",
     "load_control_config",
     "decode_rpc_attachment",
     "declare_liveliness_token",

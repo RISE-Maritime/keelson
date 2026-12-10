@@ -337,7 +337,7 @@ def test_decline_cancel_and_expiry_end_a_pending_request(co):
         RequestControl(request_id="p3", group="motion", timeout_s=1.0),
         ROC2,
     )
-    co._tick(wall=co._groups["motion"].pending.expires_at + 0.1)
+    co._tick(now=co._groups["motion"].pending.deadline + 0.1)
     assert _events(co)[-1].kind == Kind.KIND_EXPIRED
     assert not co.state("motion").HasField("pending")
 
@@ -428,7 +428,9 @@ def test_unranked_or_missing_callers_are_refused(co, caller):
         _call(co, "request", RequestControl(request_id="r", group="motion"), caller)
     )
     assert err.code == ErrorResponse.Code.PERMISSION_DENIED
-    assert _events(co)[-1].kind == Kind.KIND_REFUSED
+    # Not recorded: no event to flood the history, no replay entry to flush.
+    assert _events(co) == []
+    assert not co._groups["motion"].replies
 
 
 @pytest.mark.unit
@@ -582,3 +584,240 @@ def test_state_shows_on_stale_and_fallback(co):
     assert state.fallback_owner.caller == NAV
     assert state.fallback_after_s == pytest.approx(2.0)
     assert not state.HasField("owner")
+
+
+# -- review fixes ----------------------------------------------------------
+
+
+def _with(**changes):
+    cfg = copy.deepcopy(CONFIG)
+    cfg["control"].update(changes)
+    return cfg
+
+
+@pytest.mark.unit
+def test_an_entry_may_sit_in_one_rank_only():
+    with pytest.raises(ControlConfigError, match="another rank"):
+        load_control_config(
+            _with(ranks=["roc-gbg", BRIDGE, ROC1, NAV], may_reset=[BRIDGE])
+        )
+    # Overlap inside one rank is harmless.
+    load_control_config(_with(ranks=[["roc-gbg", ROC1], BRIDGE, NAV]))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "axis",
+    [
+        ControlAxis(subject="joystick_x_pct", source_id="a/*"),
+        ControlAxis(subject="joystick_x_pct", source_id="**"),
+        ControlAxis(subject="**", source_id="a"),
+        ControlAxis(subject="joystick_x_pct", entity_id="*", source_id="a"),
+        ControlAxis(subject="joy/x", source_id="a"),
+    ],
+)
+def test_every_field_of_a_stream_must_be_exact(co, axis):
+    m = ControlAxisMapping()
+    m.axes["steering"].CopyFrom(axis)
+    err = _err(
+        _call(
+            co,
+            "request",
+            RequestControl(request_id="r", group="motion", mapping=m),
+            ROC1,
+        )
+    )
+    assert err.code == ErrorResponse.Code.INVALID_ARGUMENT
+
+
+@pytest.mark.unit
+def test_the_deprecated_stop_is_never_gated(co):
+    cfg = copy.deepcopy(CONFIG)
+    cfg["control"]["groups"]["limits"]["procedures"].append("vehicle_lifecycle/v1/*")
+    config = load_control_config(cfg)
+    assert config.group_for("vehicle_lifecycle/v1/arm").name == "limits"
+    assert config.group_for("vehicle_lifecycle/v1/emergency_stop") is None
+    cfg["control"]["groups"]["limits"]["procedures"] = [
+        "vehicle_lifecycle/v1/emergency_stop"
+    ]
+    with pytest.raises(ControlConfigError, match="never gated"):
+        load_control_config(cfg)
+
+
+@pytest.mark.unit
+def test_no_transfer_while_latched_and_nothing_connected(connected):
+    latched = [False]
+    co = ControlOwnership(
+        MagicMock(),
+        base_path="rise",
+        entity_id="sv-aurora",
+        source_id="mavlink",
+        config=load_control_config(CONFIG),
+        connect=lambda group, mapping: connected.append((group, mapping)),
+        latched=lambda: latched[0],
+    )
+    co._publishers = {"motion": MagicMock(), "limits": MagicMock()}
+    co._event_publisher = MagicMock()
+    _call(co, "request", RequestControl(request_id="r1", group="motion"), ROC1)
+    # A STOP latched after the call passed the guard.
+    latched[0] = True
+    err = _err(
+        _call(
+            co,
+            "take",
+            TakeControl(request_id="t", group="motion", mapping=_mapping()),
+            BRIDGE,
+        )
+    )
+    assert err.code == ErrorResponse.Code.INVALID_STATE
+    assert co.state("motion").owner.caller == ROC1
+    # The owner's set_mapping connects nothing while latched.
+    co.set_mapping("motion", _mapping(), ROC1)
+    assert connected[-1] == ("motion", None)
+    assert co._groups["motion"].mapping is None
+
+
+@pytest.mark.unit
+def test_a_failed_connect_leaves_nothing_connected(connected):
+    def connect(group, mapping):
+        connected.append((group, mapping))
+        if mapping is not None:
+            raise RuntimeError("declare failed")
+
+    co = ControlOwnership(
+        MagicMock(),
+        base_path="rise",
+        entity_id="sv-aurora",
+        source_id="mavlink",
+        config=load_control_config(CONFIG),
+        connect=connect,
+    )
+    co._publishers = {"motion": MagicMock(), "limits": MagicMock()}
+    co._event_publisher = MagicMock()
+    _call(co, "request", RequestControl(request_id="r1", group="motion"), ROC1)
+    op = _call(
+        co,
+        "take",
+        TakeControl(request_id="t", group="motion", mapping=_mapping()),
+        BRIDGE,
+    )
+    assert "connect failed" in _err(op).error_description
+    assert connected[-1] == ("motion", None)
+    state = co.state("motion")
+    assert state.owner.caller == ROC1
+    assert not any(a.source_key for a in state.axes)
+
+
+@pytest.mark.unit
+def test_a_refused_fallback_mapping_still_moves_control(connected):
+    def connect(group, mapping):
+        if mapping is not None and mapping.axes["steering"].source_id == "nav":
+            raise RuntimeError("declare failed")
+        connected.append((group, mapping))
+
+    co = ControlOwnership(
+        MagicMock(),
+        base_path="rise",
+        entity_id="sv-aurora",
+        source_id="mavlink",
+        config=load_control_config(CONFIG),
+        connect=connect,
+    )
+    co._publishers = {"motion": MagicMock(), "limits": MagicMock()}
+    co._event_publisher = MagicMock()
+    _call(
+        co,
+        "request",
+        RequestControl(request_id="r1", group="motion", mapping=_mapping()),
+        ROC1,
+    )
+    co._tick(now=co._groups["motion"].connected_at + 3.0)
+    assert co.state("motion").owner.caller == NAV
+    assert co._groups["motion"].mapping is None
+    assert connected[-1] == ("motion", None)
+    assert _events(co)[-1].kind == Kind.KIND_REFLEX
+
+
+@pytest.mark.unit
+def test_the_stop_keeps_the_fallback_mapping(co, connected):
+    _call(co, "take", TakeControl(request_id="t", group="motion"), NAV)
+    fallback = co._groups["motion"].mapping
+    assert fallback is not None
+    co.disconnect_all()
+    assert co._groups["motion"].mapping is fallback
+    # A mapping made by an act goes.
+    _call(
+        co,
+        "take",
+        TakeControl(request_id="t2", group="motion", mapping=_mapping()),
+        BRIDGE,
+    )
+    co.disconnect_all()
+    assert co._groups["motion"].mapping is None
+
+
+@pytest.mark.unit
+def test_a_pending_request_overtaken_by_another_grant_expires(co):
+    _call(co, "request", RequestControl(request_id="r1", group="motion"), ROC1)
+    _call(co, "request", RequestControl(request_id="p1", group="motion"), ROC2)
+    _call(
+        co,
+        "allow_takeover",
+        AllowTakeover(request_id="a", group="motion", allowed=True),
+        ROC1,
+    )
+    # p1 is pending, so a second request is refused; a take moves control.
+    _call(co, "take", TakeControl(request_id="t", group="motion"), BRIDGE)
+    kinds = [e.kind for e in _events(co)]
+    assert kinds[-2:] == [Kind.KIND_TAKEOVER, Kind.KIND_EXPIRED]
+    assert _events(co)[-1].request_id == "p1"
+
+
+@pytest.mark.unit
+def test_a_handover_to_the_pending_requester_does_not_expire_it(co):
+    _call(co, "request", RequestControl(request_id="r1", group="motion"), ROC1)
+    _call(co, "request", RequestControl(request_id="p1", group="motion"), ROC2)
+    _call(
+        co,
+        "release",
+        ReleaseControl(request_id="rel", group="motion", to=ROC2),
+        ROC1,
+    )
+    assert Kind.KIND_EXPIRED not in [e.kind for e in _events(co)]
+
+
+@pytest.mark.unit
+def test_the_fallback_owner_releases_to_nobody(co, connected):
+    _call(co, "take", TakeControl(request_id="t", group="motion"), NAV)
+    state = _state(
+        _call(co, "release", ReleaseControl(request_id="r", group="motion"), NAV)
+    )
+    assert not state.HasField("owner")
+    assert connected[-1] == ("motion", None)
+
+
+@pytest.mark.unit
+def test_a_transfer_resets_the_input_state(co):
+    _call(
+        co,
+        "request",
+        RequestControl(request_id="r1", group="motion", mapping=_mapping()),
+        ROC1,
+    )
+    start = co._groups["motion"].connected_at
+    co._tick(now=start + 1.0)  # stale, no sample
+    assert _events(co)[-1].kind == Kind.KIND_STALE
+    _call(
+        co,
+        "take",
+        TakeControl(
+            request_id="t", group="motion", mapping=_mapping("joystick/bridge")
+        ),
+        BRIDGE,
+    )
+    state = co.state("motion")
+    steering = {a.name: a for a in state.axes}["steering"]
+    assert steering.input == Input.INPUT_LIVE
+    assert steering.source_key.endswith("joystick_x_pct/joystick/bridge")
+    co._tick()
+    assert Kind.KIND_LIVE not in [e.kind for e in _events(co)]

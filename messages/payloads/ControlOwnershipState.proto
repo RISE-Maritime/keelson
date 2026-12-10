@@ -42,7 +42,8 @@ message ControlOwnershipState {
     enum Input {
       INPUT_UNSPECIFIED = 0;
       INPUT_NONE = 1;   // nothing connected
-      INPUT_LIVE = 2;   // samples arriving within the executor's window
+      INPUT_LIVE = 2;   // samples arriving within the executor's window,
+                        // or connected less than that window ago
       INPUT_STALE = 3;  // connected, but silent for longer than the window
     }
     Input input = 3;

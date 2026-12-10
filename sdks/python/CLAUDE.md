@@ -60,7 +60,7 @@ Application scaffolding subpackage. Exports in `scaffolding/__init__.py`:
 | `exceptions.py` | `suppress_exception()` |
 | `logging.py` | `setup_logging()` |
 | `configurable.py` | `make_configurable()` (serves `configurable/v1` via `serve_rpc`) |
-| `control_ownership.py` | `ControlOwnership` (executor side of `control_ownership/v1`: groups, owners, ranks, `gate()`, `may_reset()`, stale/reflex, state + event publishing), `load_control_config()`, `ControlConfig`, `ControlConfigError` |
+| `control_ownership.py` | `ControlOwnership` (executor side of `control_ownership/v1`: groups, owners, ranks, `gate()`, `may_reset()`, stale/reflex, state + event publishing), `load_control_config()`, `check_exact_mapping()`, `ControlConfig`, `ControlConfigError` |
 | `emergency_stop.py` | `EmergencyStopLatch` (executor side of `emergency_stop/v1`: latch, `guard()` for acts, `emergency_stop_state` publishing), `LatchMismatch` |
 | `qos_zenoh.py` | `declare_publisher()`, `declare_publisher_for_subject()`, `zenoh_publisher_kwargs()` |
 

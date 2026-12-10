@@ -14,6 +14,7 @@ every executor::
         session, base_path=..., entity_id=..., source_id=...,
         config=config, connect=install_mapping,      # (group, mapping | None)
         guard=estop.guard,                           # refuse while latched
+        latched=lambda: estop.latched,               # re-checked under the lock
     )
     ownership.serve()
     handler = ownership.gate("vehicle_mission/v1/upload_mission", handler)
@@ -75,6 +76,10 @@ EVENT_SUBJECT = "control_ownership_event"
 # Procedures that no group may gate: the emergency stop is never restricted
 # (spec §1 rule 5), and ownership calls are judged by rank, not by owner.
 _NEVER_GATED = ("emergency_stop/", "control_ownership/")
+# The deprecated stop is a stop too: anyone may call it, whatever a group's
+# wildcard says.
+_NEVER_GATED_PROCEDURES = frozenset({"vehicle_lifecycle/v1/emergency_stop"})
+_KEY_CHUNK = re.compile(r"[a-z0-9_\-.]+")
 _PROCEDURE_RE = re.compile(r"^[a-z0-9_]+/v[1-9][0-9]*/([a-z0-9_]+|\*)$")
 _TICK_S = 0.1
 _REPLAYS_KEPT = 64
@@ -117,6 +122,8 @@ class GroupConfig:
     fallback: Optional[FallbackConfig]
 
     def gates(self, procedure: str) -> bool:
+        if procedure in _NEVER_GATED_PROCEDURES:
+            return False
         iface_version = procedure.rsplit("/", 1)[0]
         return procedure in self.procedures or f"{iface_version}/*" in self.procedures
 
@@ -155,13 +162,31 @@ def _covered(entry: str, entries) -> bool:
 
 
 def _exact_axis(name: str, axis: ControlAxis) -> None:
-    if not axis.subject:
-        raise ValueError(f"axis {name!r}: no subject")
-    if not axis.source_id or any(c in axis.source_id for c in "*$?#"):
+    """One exact stream: a subject, an optional entity_id (default: the
+    executor's own) and a source_id, every chunk literal (no wildcards)."""
+    if not _KEY_CHUNK.fullmatch(axis.subject):
+        raise ValueError(
+            f"axis {name!r}: subject must be one exact chunk, got {axis.subject!r}"
+        )
+    if axis.entity_id and not _KEY_CHUNK.fullmatch(axis.entity_id):
+        raise ValueError(
+            f"axis {name!r}: entity_id must be one exact chunk, "
+            f"got {axis.entity_id!r}"
+        )
+    if not axis.source_id or not all(
+        _KEY_CHUNK.fullmatch(c) for c in axis.source_id.split("/")
+    ):
         raise ValueError(
             f"axis {name!r}: source_id must name one exact stream, "
             f"got {axis.source_id!r}"
         )
+
+
+def check_exact_mapping(mapping: ControlAxisMapping) -> None:
+    """Raise ``ValueError`` unless every axis of ``mapping`` names one exact
+    stream (as a control config requires)."""
+    for name, axis in mapping.axes.items():
+        _exact_axis(name, axis)
 
 
 def _mapping_from_dict(where: str, axes: Mapping) -> ControlAxisMapping:
@@ -240,6 +265,16 @@ def load_control_config(source: Union[str, Path, Mapping[str, Any]]) -> ControlC
         ranks.append(entries)
     if not ranks:
         raise ControlConfigError("ranks: at least one entry is required")
+    for i, tier in enumerate(ranks):
+        for j, other in enumerate(ranks):
+            if i == j:
+                continue
+            for entry in tier:
+                if _covered(entry, other):
+                    raise ControlConfigError(
+                        f"ranks: {entry!r} is covered by an entry of another "
+                        f"rank; an entry may sit in one rank only"
+                    )
     all_entries = [e for tier in ranks for e in tier]
 
     may_reset = tuple(raw.get("may_reset") or ())
@@ -304,7 +339,7 @@ def load_control_config(source: Union[str, Path, Mapping[str, Any]]) -> ControlC
                 raise ControlConfigError(
                     f"{where}.procedures: {proc!r} is not interface/vN/procedure"
                 )
-            if proc.startswith(_NEVER_GATED):
+            if proc.startswith(_NEVER_GATED) or proc in _NEVER_GATED_PROCEDURES:
                 raise ControlConfigError(f"{where}.procedures: {proc!r} is never gated")
             iface_version = proc.rsplit("/", 1)[0]
             for other in (proc, f"{iface_version}/*"):
@@ -394,7 +429,8 @@ class _Refused(Exception):
 class _Pending:
     requester: Holder
     request_id: str
-    expires_at: float  # wall clock
+    expires_at: float  # wall clock, published
+    deadline: float  # monotonic, decides
     mapping: Optional[ControlAxisMapping]
 
 
@@ -436,6 +472,7 @@ class ControlOwnership:
         config: ControlConfig,
         connect: Callable[[str, Optional[ControlAxisMapping]], None],
         guard: Optional[Callable] = None,
+        latched: Optional[Callable[[], bool]] = None,
         snapshot_period_s: float = 5.0,
         log: Optional[logging.Logger] = None,
     ) -> None:
@@ -446,6 +483,7 @@ class ControlOwnership:
         self.config = config
         self._connect = connect
         self._guard = guard
+        self._latched = latched or (lambda: False)
         self._snapshot_period_s = snapshot_period_s
         self._log = log or logger
 
@@ -480,7 +518,10 @@ class ControlOwnership:
                     f"{procedure}: caller {op.caller or '(none)'} is not the owner "
                     f"of {group.name}"
                 )
-                self._event(Kind.KIND_REFUSED, group.name, by=op, reason=text)
+                if op.caller is not None and self.config.rank_of(op.caller) is not None:
+                    self._event(Kind.KIND_REFUSED, group.name, by=op, reason=text)
+                else:
+                    self._log.info("[control] %s refused: %s", group.name, text)
                 op.reply_err(text, ErrorResponse.Code.PERMISSION_DENIED)
                 return
             handler(op)
@@ -513,10 +554,19 @@ class ControlOwnership:
         self._publish(group)
 
     def disconnect_all(self) -> None:
-        """Remove every connection of every group (the emergency stop's
-        cut). Owners are unchanged."""
+        """Remove every connection made by an act (the emergency stop's
+        cut). Owners are unchanged. The fallback mapping, held by the
+        fallback owner, is config and stays (spec §1 rule 6): the output gate
+        blocks it while latched, and it drives again after the reset."""
         with self._lock:
             for state in self._groups.values():
+                fallback = state.config.fallback
+                if (
+                    fallback is not None
+                    and fallback.mapping is not None
+                    and state.mapping is fallback.mapping
+                ):
+                    continue
                 if state.config.axes:
                     try:
                         self._install(state, None)
@@ -630,12 +680,38 @@ class ControlOwnership:
                 )
             for name, axis in mapping.axes.items():
                 _exact_axis(name, axis)
-        if state.config.axes or mapping is not None:
-            self._connect(state.config.name, mapping)
+        if mapping is not None and self._latched():
+            # A call that passed the guard before a STOP latched: connect
+            # nothing, so the reset restores nothing (spec §1 rule 6).
+            mapping = None
+        try:
+            if state.config.axes or mapping is not None:
+                self._connect(state.config.name, mapping)
+        except ValueError:
+            raise  # refused before anything changed
+        except Exception:
+            # Failed part-way: leave nothing connected rather than a mix.
+            self._log.exception(
+                "connect of %s failed; disconnecting", state.config.name
+            )
+            state.mapping = None
+            try:
+                self._connect(state.config.name, None)
+            finally:
+                self._reset_inputs(state)
+            raise
         state.mapping = mapping
-        state.connected_at = time.monotonic()
+        self._reset_inputs(state)
+
+    def _reset_inputs(self, state: _GroupState) -> None:
+        """A fresh connection starts with no samples: it counts as live for
+        stale_after_s, and the old stream's input state is gone."""
+        now = time.monotonic()
+        wall = time.time()
+        state.connected_at = now
         for axis in state.config.axes:
             self._last_sample.pop(axis, None)
+            state.inputs[axis] = (self.axis_input(axis, now), wall)
 
     def _transfer(
         self,
@@ -666,7 +742,9 @@ class ControlOwnership:
             request_id=request_id,
             reason=reason,
         )
-        if dropped is not None and kind != Kind.KIND_HANDOVER:
+        if dropped is not None and (
+            to is None or dropped.requester.caller != to.caller
+        ):
             self._event(
                 Kind.KIND_EXPIRED,
                 state.config.name,
@@ -695,19 +773,27 @@ class ControlOwnership:
                 f"unknown group {request.group!r}", ErrorResponse.Code.INVALID_ARGUMENT
             )
             return
+        # Callers outside ranks are refused before anything is recorded: no
+        # replay entry and no event, so they cannot flush the replay table
+        # or flood the event history. The RPC audit log has them.
+        if op.caller is None or self.config.rank_of(op.caller) is None:
+            op.reply_err(
+                (
+                    "no caller"
+                    if op.caller is None
+                    else f"caller {op.caller} is not in ranks"
+                ),
+                ErrorResponse.Code.PERMISSION_DENIED,
+            )
+            return
         replay_key = (op.procedure, request.request_id, op.caller)
         with self._lock:
             replay = state.replies.get(replay_key)
             if replay is None:
                 try:
-                    if op.caller is None:
+                    if self._latched():
                         raise _Refused(
-                            ErrorResponse.Code.PERMISSION_DENIED, "no caller"
-                        )
-                    if self.config.rank_of(op.caller) is None:
-                        raise _Refused(
-                            ErrorResponse.Code.PERMISSION_DENIED,
-                            f"caller {op.caller} is not in ranks",
+                            ErrorResponse.Code.INVALID_STATE, "emergency stop latched"
                         )
                     body(state, request, op)
                     replay = (True, self._state_locked(state).SerializeToString())
@@ -722,6 +808,12 @@ class ControlOwnership:
                     )
                 except ValueError as exc:
                     replay = (False, (str(exc), ErrorResponse.Code.INVALID_ARGUMENT))
+                except Exception as exc:
+                    # connect failed part-way; _install left nothing connected.
+                    replay = (
+                        False,
+                        (f"connect failed: {exc}", ErrorResponse.Code.UNSPECIFIED),
+                    )
                 state.replies[replay_key] = replay
                 while len(state.replies) > _REPLAYS_KEPT:
                     state.replies.popitem(last=False)
@@ -771,6 +863,7 @@ class ControlOwnership:
                 requester=_holder(op.caller, op.operator),
                 request_id=req.request_id,
                 expires_at=time.time() + timeout,
+                deadline=time.monotonic() + timeout,
                 mapping=mapping,
             )
 
@@ -838,7 +931,11 @@ class ControlOwnership:
             fallback = state.config.fallback
             to = None
             mapping = None
-            if fallback is not None and fallback.owner is not None:
+            if (
+                fallback is not None
+                and fallback.owner is not None
+                and fallback.owner != op.caller
+            ):
                 to = _holder(fallback.owner)
                 mapping = fallback.mapping
             self._transfer(
@@ -955,23 +1052,37 @@ class ControlOwnership:
                     ]
                     if silent:
                         to = None if fallback.owner is None else _holder(fallback.owner)
+                        reason = f"no input on {', '.join(sorted(silent))}"
                         try:
                             self._transfer(
                                 state,
                                 Kind.KIND_REFLEX,
                                 to,
                                 fallback.mapping,
-                                reason=f"no input on {', '.join(sorted(silent))}",
+                                reason=reason,
                             )
                         except Exception:
                             self._log.exception(
                                 "fallback mapping of %s refused; nothing connected",
                                 name,
                             )
-                            state.mapping = None
+                            # Control still moves, with nothing connected, so
+                            # the reflex does not retry on every tick.
+                            try:
+                                self._transfer(
+                                    state,
+                                    Kind.KIND_REFLEX,
+                                    to,
+                                    None,
+                                    reason=reason + "; fallback mapping refused",
+                                )
+                            except Exception:
+                                self._log.exception("disconnect of %s failed", name)
+                                state.owner = to
+                                state.mapping = None
                         changed.add(name)
                 # expiry
-                if state.pending is not None and wall >= state.pending.expires_at:
+                if state.pending is not None and now >= state.pending.deadline:
                     self._event(
                         Kind.KIND_EXPIRED, name, request_id=state.pending.request_id
                     )

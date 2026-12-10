@@ -348,7 +348,7 @@ invocation before the new one is declared.
 
 | Field | Purpose |
 | --- | --- |
-| `min_interval_s` | Minimum interval between `RC_CHANNELS_OVERRIDE` emissions in seconds. Caps the wire rate when both axes update at the same producer cadence (default 0 = emit on every arrival). |
+| `min_interval_s` | Minimum interval between `RC_CHANNELS_OVERRIDE` emissions in seconds. Caps the wire rate when both axes update at the same producer cadence (default 0 = emit on every arrival). Ignored with `--control-config`. |
 | `max_axis_age_s` | If any mapped axis's last sample is older than this (wall clock), skip the emission. Lets the autopilot's RC override stream go silent and trip its failsafe when a producer dies. Default 0 = no staleness check. Ignored with `--control-config`. |
 
 ### Control ownership (`--control-config`)
@@ -366,10 +366,15 @@ above holds unchanged: any caller may set the mapping.
 - **Moving control.** `control_ownership/v1` (`request`, `decline`,
   `cancel`, `release`, `allow_takeover`, `take`) on
   `{realm}/@v0/{entity_id}/@rpc/control_ownership/v1/{procedure}/{source_id}`.
-  A transfer carries the new owner's `ControlAxisMapping`: the old
-  subscribers are undeclared and the new ones declared in the same step.
-- **Exact streams.** Every axis must name a `subject` and an exact
-  `source_id`; an empty or wildcard `source_id` is `INVALID_ARGUMENT`.
+  A transfer carries the new owner's `ControlAxisMapping`: the new
+  subscribers are declared, then swapped in for the old ones in one step;
+  a sample still queued for an old subscriber is dropped. A fresh
+  connection holds the previous output until its first sample (within
+  `stale_after_s`), so a handover has no gap.
+- **Exact streams.** Every axis must name an exact `subject`, `source_id`
+  and (if given) `entity_id`; an empty or wildcard one is
+  `INVALID_ARGUMENT`. `min_interval_s` and `max_axis_age_s` are ignored, and
+  `get_control_mapping` reports them unset.
 - **Fixed-rate emission.** `RC_CHANNELS_OVERRIDE` is sent every 0.1 s, not
   per sample. A live axis follows its stream; a stale axis (no sample for
   its `stale_after_s`) applies `on_stale`: `hold` repeats the last output,
@@ -378,9 +383,15 @@ above holds unchanged: any caller may set the mapping.
   connected at all, one all-zero frame is sent, then nothing.
 - **Fallback.** A connected axis silent for `fallback.after_s` passes the
   group to its fallback owner and mapping, or to nobody.
-- **Emergency stop.** STOP removes the group's connections through the
-  ownership (owners stay); `reset` is accepted only from callers on
-  `may_reset`.
+- **Emergency stop.** STOP removes the connections made by acts through
+  the ownership (owners stay); the fallback mapping, held by the fallback
+  owner, is config and stays, blocked by the output gate until the reset.
+  `reset` is accepted only from callers on `may_reset`. Neither
+  `emergency_stop/v1` nor the deprecated `vehicle_lifecycle/v1/emergency_stop`
+  can be gated, whatever a group's wildcard says.
+- **Not gated by the example.** `mavlink_command/v1/send_command_long` and
+  the `vehicle_param/v1` writes can arm, change modes and change limits;
+  list them under the group if only the owner should call them.
 - **State.** `control_ownership/{source_id}/{group}` (every change and every
   5 s) and `control_ownership_event/{source_id}`.
 
@@ -398,7 +409,9 @@ control:
         steering: {on_stale: neutral, stale_after_s: 0.5, slew_pct_per_s: 40}
         throttle: {on_stale: neutral, stale_after_s: 0.5, slew_pct_per_s: 20}
       procedures: [vehicle_control/v1/set_control_mapping, vehicle_navigation/v1/*,
-                   vehicle_mission/v1/*, vehicle_lifecycle/v1/arm, vehicle_lifecycle/v1/set_mode]
+                   vehicle_mission/v1/upload_mission, vehicle_mission/v1/clear_mission,
+                   vehicle_mission/v1/set_current_waypoint,
+                   vehicle_lifecycle/v1/arm, vehicle_lifecycle/v1/set_mode]
       fallback: {after_s: 2.0, owner: none}
     limits:
       procedures: [vehicle_geofence/v1/*]

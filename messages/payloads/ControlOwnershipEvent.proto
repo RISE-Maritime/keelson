@@ -14,15 +14,14 @@ message ControlOwnershipEvent {
     KIND_UNSPECIFIED = 0;
     KIND_HANDOVER = 1;   // with the owner's consent, or to an unowned group
     KIND_TAKEOVER = 2;   // by rank, without consent
-    reserved 3;          // KIND_PRIORITY, deferred
-    KIND_REFLEX = 4;     // to the fallback owner after lasting stale input
-    KIND_RELEASE = 5;    // released by the owner, to the fallback owner or nobody
-    KIND_REFUSED = 6;    // a call refused; `by` is the caller, `reason` why
-    KIND_EXPIRED = 7;    // a pending request timed out
-    KIND_DECLINED = 8;   // a pending request refused by the owner
-    KIND_CANCELLED = 9;  // a pending request withdrawn by the requester
-    KIND_STALE = 10;     // an axis went stale; `reason` names it
-    KIND_LIVE = 11;      // an axis came back; `reason` names it
+    KIND_REFLEX = 3;     // to the fallback owner after lasting stale input
+    KIND_RELEASE = 4;    // released by the owner, to the fallback owner or nobody
+    KIND_REFUSED = 5;    // a call by a ranked caller refused; `by` is the caller, `reason` why
+    KIND_EXPIRED = 6;    // a pending request timed out, or control moved to another
+    KIND_DECLINED = 7;   // a pending request refused by the owner
+    KIND_CANCELLED = 8;  // a pending request withdrawn by the requester
+    KIND_STALE = 9;      // an axis went stale; `reason` names it
+    KIND_LIVE = 10;      // an axis came back; `reason` names it
   }
   Kind kind = 2;
 
