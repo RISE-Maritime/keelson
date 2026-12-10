@@ -86,17 +86,23 @@ _NO_ATTACHMENT: Mapping[str, str] = MappingProxyType({})
 
 def encode_rpc_attachment(attachment: Mapping[str, str]) -> bytes:
     """Serialize an RPC attachment (§3.8): a map of string keys to string
-    values in the zenoh-ext format, readable from every Zenoh binding."""
+    values in the zenoh-ext format, readable from every Zenoh binding.
+    Raises ``TypeError`` on a key or value that is not a ``str``."""
+    for key, value in attachment.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise TypeError(
+                f"RPC attachment keys and values must be str, got {key!r}: {value!r}"
+            )
     return bytes(zenoh.ext.z_serialize(dict(attachment)).to_bytes())
 
 
 def decode_rpc_attachment(data) -> Mapping[str, str]:
-    """Decode an RPC attachment (``zenoh.ZBytes``, bytes or ``None``). An
-    absent or undecodable attachment is an empty map (§3.8)."""
+    """Decode an RPC attachment (``zenoh.ZBytes``, a bytes-like object or
+    ``None``). An absent or undecodable attachment is an empty map (§3.8)."""
     if data is None:
         return _NO_ATTACHMENT
     try:
-        if isinstance(data, (bytes, bytearray)):
+        if isinstance(data, (bytes, bytearray, memoryview)):
             data = zenoh.ZBytes(bytes(data))
         return MappingProxyType(zenoh.ext.z_deserialize(dict[str, str], data))
     except Exception:
@@ -151,13 +157,26 @@ def reply_err(
         logger.exception("Failed to reply_err on RPC")
 
 
+def _printable(text: str) -> str:
+    """``text`` with non-printable characters escaped, so a caller cannot
+    forge or split audit-log lines."""
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
 def _by(attachment: Mapping[str, str]) -> str:
-    """Audit-log suffix naming the caller (and any other attachment keys)."""
+    """Audit-log suffix naming the caller (and any other attachment keys),
+    escaped: the attachment is caller-supplied."""
     if not attachment:
         return ""
     caller = attachment.get(keelson.ATTACHMENT_CALLER)
-    others = {k: v for k, v in attachment.items() if k != keelson.ATTACHMENT_CALLER}
-    text = f" by {caller}" if caller is not None else ""
+    others = {
+        _printable(k): _printable(v)
+        for k, v in attachment.items()
+        if k != keelson.ATTACHMENT_CALLER
+    }
+    text = f" by {_printable(caller)}" if caller is not None else ""
     if others:
         text += f" {others}"
     return text
@@ -188,7 +207,8 @@ def _make_dispatcher(
             attachment = decode_rpc_attachment(query.attachment)
         except Exception:
             attachment = _NO_ATTACHMENT
-        log.info("[RPC] %s(%s) called%s", procedure, summary, _by(attachment))
+        by = _by(attachment)
+        log.info("[RPC] %s(%s) called%s", procedure, summary, by)
 
         tracker = ReplyTracker(query)
         op = RpcOp(
@@ -207,12 +227,13 @@ def _make_dispatcher(
         dur_ms = (time.perf_counter() - t0) * 1000.0
 
         if tracker.ok:
-            log.info("[RPC] %s(%s) -> OK in %.1fms", procedure, summary, dur_ms)
+            log.info("[RPC] %s(%s)%s -> OK in %.1fms", procedure, summary, by, dur_ms)
         elif tracker.err_code is not None:
             log.info(
-                "[RPC] %s(%s) -> ERR(%s): %s in %.1fms",
+                "[RPC] %s(%s)%s -> ERR(%s): %s in %.1fms",
                 procedure,
                 summary,
+                by,
                 tracker.err_code,
                 tracker.err_text,
                 dur_ms,
@@ -220,9 +241,10 @@ def _make_dispatcher(
         else:
             # Handler returned without replying — shouldn't happen, flag it.
             log.warning(
-                "[RPC] %s(%s) handler returned without reply in %.1fms",
+                "[RPC] %s(%s)%s handler returned without reply in %.1fms",
                 procedure,
                 summary,
+                by,
                 dur_ms,
             )
 

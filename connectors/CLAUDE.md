@@ -57,8 +57,11 @@ Review it against the rules there:
   force (no default subscriptions, no wildcards, no discovery);
 - a connection is made by deployment config or by an act (an RPC), never by
   the executor itself;
-- it publishes the connections in force;
-- it serves `emergency_stop/v1` (`keelson.scaffolding.EmergencyStopLatch`).
+- it publishes the connections in force (SHOULD now, MUST once control
+  ownership, #485, gives them a subject);
+- it serves `emergency_stop/v1` (`keelson.scaffolding.EmergencyStopLatch`);
+  a STOP removes connections made by acts and gates the outputs, while
+  config connections stay.
 
 Callers name themselves with the `caller` RPC attachment (§3.8);
 `serve_rpc` decodes it into `RpcOp.caller` and logs it.

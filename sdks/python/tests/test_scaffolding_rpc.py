@@ -262,6 +262,70 @@ def test_unknown_keys_are_kept_and_do_not_change_the_caller(session):
 
 
 @pytest.mark.unit
+def test_caller_is_named_on_the_outcome_lines(session, caplog):
+    seen, callback = _serve_capturing(session)
+    attachment = zenoh.ZBytes(
+        encode_rpc_attachment({keelson.ATTACHMENT_CALLER: "carl@roc2"})
+    )
+
+    def refuse(op: RpcOp):
+        op.reply_err("no", ErrorResponse.Code.PERMISSION_DENIED)
+
+    serve_rpc(
+        session,
+        base_path="realm",
+        entity_id="boat",
+        responder_id="conn/0",
+        interface="replay_control",
+        handlers={"pause": refuse},
+    )
+    refused = _declared_callbacks(session)["pause"][1]
+    with caplog.at_level(logging.INFO, logger="keelson.scaffolding.rpc"):
+        callback(_make_query(attachment=attachment))
+        refused(_make_query(attachment=attachment))
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("play() by carl@roc2 -> OK" in m for m in messages)
+    assert any("pause() by carl@roc2 -> ERR(PERMISSION_DENIED)" in m for m in messages)
+
+
+@pytest.mark.unit
+def test_caller_cannot_forge_log_lines(session, caplog):
+    _, callback = _serve_capturing(session)
+    forged = "carl@roc2\n[RPC] stop() -> OK"
+    attachment = zenoh.ZBytes(
+        encode_rpc_attachment({keelson.ATTACHMENT_CALLER: forged, "k\r": "v\x1b"})
+    )
+    with caplog.at_level(logging.INFO, logger="keelson.scaffolding.rpc"):
+        callback(_make_query(attachment=attachment))
+    messages = [r.getMessage() for r in caplog.records]
+    assert messages and all("\n" not in m and "\r" not in m for m in messages)
+    assert all("\x1b" not in m for m in messages)
+    assert any("called by carl@roc2\\n[RPC]" in m for m in messages)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "attachment", [{"caller": 1}, {1: "carl@roc2"}, {"caller": b"carl@roc2"}]
+)
+def test_encode_refuses_non_string_keys_and_values(attachment):
+    with pytest.raises(TypeError):
+        encode_rpc_attachment(attachment)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("wrap", [bytes, bytearray, memoryview, zenoh.ZBytes])
+def test_decode_accepts_every_bytes_form(wrap):
+    assert decode_rpc_attachment(wrap(_TS_BYTES))["caller"] == "carl@roc2"
+
+
+@pytest.mark.unit
+def test_decoded_attachment_is_read_only():
+    attachment = decode_rpc_attachment(_TS_BYTES)
+    with pytest.raises(TypeError):
+        attachment["caller"] = "someone@else"
+
+
+@pytest.mark.unit
 def test_reply_tracker_tracks_outcome_and_forwards_attributes():
     query = Mock()
     query.custom_attribute = "zenoh-thing"
