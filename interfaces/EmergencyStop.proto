@@ -29,8 +29,8 @@ import "EmergencyStopState.proto";
 //   the equipment after a STOP, even from a call accepted just before it.
 // - `reset` clears the latch only if it names the latched STOP; otherwise
 //   ErrorResponse INVALID_STATE. A reset while clear succeeds and changes
-//   nothing. Connections made by an act are not restored: whoever drives
-//   must reconnect. Connections made by deployment config stay through the
+//   nothing. Connections made by an act and standing orders are not
+//   restored: whoever drives must reconnect, or order again. Connections made by deployment config stay through the
 //   stop, held back by the output gate, and act again after the reset.
 // - An executor with a control config (protocols/control_ownership.yaml)
 //   accepts `reset` only from callers on its `may_reset` list, and refuses

@@ -63,7 +63,7 @@ keys:
     key: "{producer}"
     shape: instance
     storage: history
-    rate: one per transfer, per input change of an axis, per expired request and per refused call
+    rate: one per transfer, per input change of an axis, per expired request and per refused call from a ranked caller
 
 key_notes: |
   `{producer}` is the executor's own source_id, so two executors may both have
@@ -108,6 +108,10 @@ key_notes: |
   are disconnected and the new ones connected in the same step. A mapping
   names exact streams, never wildcards.
 
+  A fresh connection counts as live for `stale_after_s` from when it is made,
+  and its axis holds the previous output (neutral if there was none) until
+  its first sample, so a handover has no gap. Without a sample by then it is stale like any other.
+
 actions:
   request:
     by: requester
@@ -145,8 +149,9 @@ actions:
     rpc: {class: gated}
     note: >
       Any procedure listed under the group. Refused from anyone else, and
-      without a `caller` attachment, with PERMISSION_DENIED and a REFUSED
-      event.
+      without a `caller` attachment, with PERMISSION_DENIED. A refused caller
+      in `ranks` also gets a REFUSED event; one outside does not, so it
+      cannot flood the history.
   go_stale:
     by: executor
     clock: no sample on a connected axis for its stale_after_s
@@ -163,7 +168,8 @@ actions:
     clock: a connected axis silent for fallback.after_s
     note: >
       The group passes to the fallback owner and its mapping, or to nobody.
-      The old owner's streams are disconnected; their return changes nothing.
+      The old owner's streams are disconnected; their return changes nothing,
+      and no order they displaced resumes.
   expire:
     by: executor
     clock: a pending request reaches its timeout
@@ -255,7 +261,9 @@ invariants:
   - A stop removes the connections made by acts. The fallback mapping held by the fallback owner is config and stays, blocked by the output gate until the reset.
   - No transfer is accepted while a stop is latched.
   - An entry sits in one rank only.
-  - Accepted orders survive a transfer unless their interface says otherwise.
+  - An order that is driving survives a transfer unless its interface says otherwise.
+  - A displaced order never resumes by itself (spec §1 rule 8). Where a stream took over from an order, neither losing that stream nor the reflex brings the order back; a new act does.
+  - The deprecated vehicle_lifecycle/v1/emergency_stop is a stop, and no group gates it, not even by a wildcard.
 
 not_solved: |
   **Restart.** Ownership is not kept across a restart of the executor: it
