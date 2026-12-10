@@ -39,6 +39,7 @@ from .qos_zenoh import (
 )
 from .queue_utils import check_queue_backpressure
 from .rpc import ReplyTracker, RpcOp, RpcServer, reply_err, serve_rpc
+from .signals import GracefulShutdown
 from .routes import (
     DanglingRouteRef,
     EditionConflict,
@@ -46,12 +47,13 @@ from .routes import (
     read_stored_edition,
     resolve_route_ref,
 )
-from .signals import GracefulShutdown
 
 __all__ = [
     "add_common_arguments",
     "check_queue_backpressure",
     "create_zenoh_config",
+    "DanglingRouteRef",
+    "EditionConflict",
     "declare_liveliness",
     "declare_liveliness_token",
     "declare_publisher",
@@ -60,8 +62,6 @@ __all__ = [
     "subject_liveliness_keys",
     "declare_rpc_interface_liveliness",
     "declare_source_liveliness",
-    "DanglingRouteRef",
-    "EditionConflict",
     "GracefulShutdown",
     "LivelinessMonitor",
     "PubsubSubjectLivelinessManager",
