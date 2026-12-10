@@ -3,8 +3,7 @@
 Keelson 0.4.0 changed the version chunk of every key from `v0` to the
 verbatim chunk `@v0`. The legacy form has been **unsupported since 0.4.0**.
 This page covers both forms, why the change was made, what happens when the two
-meet on one bus, how to migrate a repository, and which RISE-Maritime
-repositories still need to.
+meet on one bus, and how to migrate a repository.
 
 ## The two forms
 
