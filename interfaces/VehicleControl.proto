@@ -22,6 +22,22 @@ import "google/protobuf/empty.proto";
 // is indifferent. The connector does not invent a new payload type
 // for actuator setpoints.
 
+// How an axis *feels* (deadband, expo, scale) is deliberately not here
+// (keelson #229). It is a property of the input device, not of the vehicle:
+// a helm wheel and a thumbstick driving the same rover want different
+// curves. So the device's publisher shapes before publishing (the
+// hand_controller profile's `shaping:` block), and this connector forwards
+// what arrives. The other two things a "profile" was asked to carry live
+// elsewhere too:
+//
+//   * a cap on what a station may command ("40 % of full throttle") is a
+//     vessel constraint enforced aboard (propulsion_constraint, carry-over
+//     C4 of the conn), not feel;
+//   * a named profile is a client preset: set_control_mapping replaces the
+//     whole mapping atomically, so applying a preset is one call.
+//
+// Which shaping produced a command is recorded by its publisher: the
+// hand_controller restates its active profile on `configuration_json`.
 message ControlAxis {
   // Entity to subscribe under. Empty string => connector's own
   // --entity-id (the typical case: a companion-board joystick driver
@@ -34,7 +50,10 @@ message ControlAxis {
   // (engine telegraph), joystick_rt_pct (right-trigger as accelerator).
   string subject = 2;
 
-  // Source-id glob pattern within the entity.
+  // Source-id within the entity. An executor with a control config
+  // (protocols/control_ownership.yaml) requires one exact stream: subject,
+  // source_id and entity_id with no wildcards, and source_id not empty.
+  // Without one, a glob is still accepted.
   string source_id = 3;
 
   // Source range hint. False (default) = bipolar source in [-100, 100],
@@ -145,7 +164,8 @@ message ControlAxisMapping {
   // mavlink2keelson), in seconds. 0 (default) = emit on every axis
   // arrival. With two axes updating at the same producer cadence this
   // doubles the wire rate; setting min_interval_s to e.g. 0.05 caps the
-  // output at 20 Hz.
+  // output at 20 Hz. Ignored where the executor has a control config: it
+  // emits at its own fixed rate (protocols/control_ownership.yaml).
   float min_interval_s = 2;
 
   // Dead-man: if any mapped axis's last sample is older than this
@@ -160,11 +180,19 @@ message ControlAxisMapping {
   // or loosen. The dead-man cannot be disabled by design. (For
   // mavlink2keelson, values above ArduPilot's RC_OVERRIDE_TIME, ~3 s by
   // default, are pointless because ArduPilot would time out first.)
+  //
+  // Superseded where the executor has a control config: there each axis's
+  // stale_after_s and on_stale are the executor's own, and this field is
+  // ignored (protocols/control_ownership.yaml).
   float max_axis_age_s = 3;
 }
 
 message ControlAxisMappingAck {}
 
+// With a control config (protocols/control_ownership.yaml) the executor
+// may list set_control_mapping under a control group: only the group's owner
+// may call it, and only for that group's axes. Ownership transfers
+// (control_ownership/v1) carry the same ControlAxisMapping.
 service VehicleControl {
   // Replace the active control-axis mapping atomically. An empty axes
   // map = stop driving (undeclare every axis subscriber). Calling this

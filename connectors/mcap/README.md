@@ -16,13 +16,14 @@ Records envelopes to an MCAP file, injecting the appropriate message schemas for
 
 ```
 usage: keelson2mcap [-h] [--log-level LOG_LEVEL] [--mode {peer,client}] [--connect CONNECT]
-                    [--listen LISTEN] [--zenoh-config ZENOH_CONFIG] -k KEY
+                    [--listen LISTEN] [--zenoh-config ZENOH_CONFIG] -k KEY [-x EXCLUDE_KEY]
                     --output-folder OUTPUT_FOLDER [--file-name FILE_NAME] [--query | --no-query]
                     [--show-frequencies | --no-show-frequencies]
                     [--extra-subjects-types EXTRA_SUBJECTS_TYPES]
                     [--rotate-when {S,M,H,D,midnight,W0,W1,W2,W3,W4,W5,W6}]
                     [--rotate-interval ROTATE_INTERVAL] [--rotate-size ROTATE_SIZE]
                     [--pid-file PID_FILE] [--warn-if-silent-s WARN_IF_SILENT_S]
+                    [--max-clock-skew-s MAX_CLOCK_SKEW_S] [--max-queue-lag-s MAX_QUEUE_LAG_S]
                     [--bypass-safeguards]
 
 A pure python mcap recorder for keelson
@@ -41,6 +42,9 @@ options:
                         here. --mode/--connect/--listen still win where they overlap. Falls back
                         to the ZENOH_CONFIG environment variable. (default: None)
   -k, --key KEY         Key expressions to subscribe to from the Zenoh session
+  -x, --exclude-key EXCLUDE_KEY
+                        Zenoh key expression to exclude from recording. Repeat for multiple
+                        exclusions. (default: [])
   --output-folder OUTPUT_FOLDER
                         Folder path where recordings will be stored.
   --file-name FILE_NAME
@@ -69,13 +73,22 @@ options:
   --warn-if-silent-s WARN_IF_SILENT_S
                         Warn once if no sample at all has arrived this long after the subscribers
                         are declared; 0 disables. (default: 10.0)
+  --max-clock-skew-s MAX_CLOCK_SKEW_S
+                        Warn (once per key per minute) when a sample's enclosed_at differs from
+                        its arrival here by more than this many seconds. Publishers on simulated
+                        or replayed time trip it by design; 0 disables. Never changes what is
+                        recorded. (default: 5.0)
+  --max-queue-lag-s MAX_QUEUE_LAG_S
+                        Warn (once per minute) when a sample waits longer than this many seconds
+                        between arrival and being written: the recorder is not keeping up. 0
+                        disables. (default: 1.0)
   --bypass-safeguards   Disable disk-space and CPU safeguards. (default: False)
 ```
 
 ### Example
 
 ```bash
-# Record all keys under a realm with hourly rotation.
+# Record a vessel with hourly rotation and exclude its logs.
 #
 # Two -k patterns are required to capture both own-entity messages and
 # observations of external entities published under the @target/ extension
@@ -91,8 +104,41 @@ uv run python connectors/mcap/bin/keelson2mcap.py \
   --file-name "%Y-%m-%d_%H%M%S" \
   --rotate-when H \
   -k "rise/@v0/my_vessel/pubsub/**" \
-  -k "rise/@v0/my_vessel/pubsub/**/@target/**"
+  -k "rise/@v0/my_vessel/pubsub/**/@target/**" \
+  -x "rise/@v0/my_vessel/pubsub/log_message/**"
 ```
+
+### Excluding keys
+
+Repeat `-x` / `--exclude-key` to drop matching samples, including replies to
+the startup storage query. An exclusion takes precedence over any matching
+include expression. The recorder logs the exclusions at startup and reports
+excluded counts separately with `--show-frequencies`. Restart the recorder
+with the new arguments to change the exclusions.
+
+### Timestamps
+
+Each recorded message carries two times:
+
+- **`log_time`** is when the sample reached the recorder. It is stamped in the Zenoh callback,
+  before the sample is queued, so a recorder that falls behind under CPU load still writes when
+  each sample arrived, not when it got round to writing it. Replay (`mcap2keelson`) orders and
+  paces by this time.
+- **`publish_time`** is the envelope's own `enclosed_at`: the publisher's clock.
+
+The recorder checks the two against each other without ever changing what it writes. It logs a
+warning, at most once per key per minute, when:
+
+- **`enclosed_at` differs from arrival by more than `--max-clock-skew-s`** (default 5 s). This
+  means the publisher's clock is off, or that it publishes on simulated or replayed time, which
+  trips this check by design. Pass `0` to turn it off on such rigs. An envelope with no
+  `enclosed_at` gets a warning of its own.
+- **A sample waited longer than `--max-queue-lag-s`** (default 1 s) between arriving and being
+  written. The file is still correct, but the recorder is not keeping up and is heading for the
+  queue backpressure abort.
+
+On shutdown, one `Timestamp check:` line summarises what was seen: the worst skew per key, the
+keys with no `enclosed_at`, and the worst lag.
 
 ### Run in container
 

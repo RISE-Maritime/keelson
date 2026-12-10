@@ -26,6 +26,7 @@ import os
 import queue
 import threading
 import time
+import uuid
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -59,12 +60,19 @@ from keelson.payloads.Primitives_pb2 import (
 from keelson.payloads.SensorStatus_pb2 import SensorStatus
 from keelson.payloads.VehicleState_pb2 import VehicleState
 from keelson.payloads.Coordinate_pb2 import Coordinate
+from keelson.interfaces.ErrorResponse_pb2 import ErrorResponse
 from keelson.interfaces.VehicleCommon_pb2 import CommandResult
 from keelson.interfaces.VehicleNavigation_pb2 import (
+    CrashStopRequest,
+    CrashStopResponse,
     NavigationTarget,
     NavigationTargetResponse,
     SetCruiseSpeedRequest,
     SetCruiseSpeedResponse,
+    SetStationOrderRequest,
+    SetStationOrderResponse,
+    SetPropulsionOrderRequest,
+    SetPropulsionOrderResponse,
     SetSteeringOrderRequest,
     SetSteeringOrderResponse,
     SpeedFrame,
@@ -126,10 +134,17 @@ from keelson.interfaces.MavlinkCommand_pb2 import (
 )
 from keelson.payloads.foxglove.LocationFix_pb2 import LocationFix
 from keelson.payloads.LocationFixQuality_pb2 import LocationFixQuality
+from keelson.payloads.ControlOwnershipState_pb2 import ControlOwnershipState
 from keelson.scaffolding import (
+    ControlConfig,
+    ControlConfigError,
+    ControlOwnership,
+    EmergencyStopLatch,
     GracefulShutdown,
     RpcOp,
     add_common_arguments,
+    check_exact_mapping,
+    load_control_config,
     create_zenoh_config,
     declare_liveliness,
     declare_publisher,
@@ -145,85 +160,6 @@ import skarv
 import skarv.middlewares
 import skarv.utilities
 from skarv.utilities.zenoh import mirror as skarv_mirror
-
-
-# ---------------------------------------------------------------------------
-# pymavlink monkey-patch
-#
-# pymavlink 2.4.49 (and master at time of writing) crashes in add_message
-# when a message type is first seen without an instance-field value, then
-# later arrives with one — the "simple case" branch stores the message
-# without initializing ._instances, so the next call dereferences None.
-# Real ArduPilot Rover hits this; SITL does not.
-#
-# The patch only needs to be installed before any MAVLink message parsing
-# happens (i.e. before the connector's main recv loop). Defining + applying
-# it here, after imports, keeps the imports E402-clean and still runs the
-# patch well before runtime.
-# ---------------------------------------------------------------------------
-
-
-def _pymavlink_add_message_is_broken() -> bool:
-    """Probe whether pymavlink's add_message crashes on the (no-instance,
-    then-instance) sequence. Returns True if it still has the bug we need
-    to patch around; False if pymavlink has fixed it upstream.
-    """
-
-    class _FakeMsg:
-        # Mimic enough of a pymavlink message instance for add_message to
-        # exercise both branches. _instance_field names the attribute
-        # add_message uses to switch between simple / instanced storage.
-        _instance_field = "compass_id"
-
-        def __init__(self, compass_id):
-            self.compass_id = compass_id
-
-        def get_type(self):
-            return "FAKE"
-
-    messages: dict = {}
-    try:
-        # Step 1: simple-case branch — instance field unset.
-        mavutil.add_message(messages, "FAKE", _FakeMsg(compass_id=None))
-        # Step 2: instanced branch — bug surfaces when reading _instances
-        # from the previously-stored message.
-        mavutil.add_message(messages, "FAKE", _FakeMsg(compass_id=1))
-    except (AttributeError, TypeError):
-        return True
-    return False
-
-
-def _patch_pymavlink_add_message() -> None:
-    import copy as _copy
-
-    def add_message(messages, mtype, msg):  # type: ignore[no-redef]
-        if (
-            msg._instance_field is None
-            or getattr(msg, msg._instance_field, None) is None
-        ):
-            prev = messages.get(mtype)
-            messages[mtype] = msg
-            messages[mtype]._instances = (
-                getattr(prev, "_instances", None) if prev is not None else None
-            )
-            return
-        instance_value = getattr(msg, msg._instance_field)
-        prev = messages.get(mtype)
-        prev_instances = getattr(prev, "_instances", None) if prev is not None else None
-        if prev_instances is None:
-            prev_instances = {}
-        prev_instances[instance_value] = msg
-        messages[mtype] = _copy.copy(msg)
-        messages[mtype]._instances = prev_instances
-        messages["%s[%s]" % (mtype, str(instance_value))] = _copy.copy(msg)
-
-    mavutil.add_message = add_message
-
-
-# Only apply the patch if the installed pymavlink actually still has the
-# bug — if upstream has been fixed, leave their implementation alone.
-if _pymavlink_add_message_is_broken():
-    _patch_pymavlink_add_message()
 
 
 # ---------------------------------------------------------------------------
@@ -812,6 +748,31 @@ def map_position_target_global_int(msg, ts: int) -> Mapping:
 _MISSION_CACHE_LOCK = threading.Lock()
 _CACHED_MISSION: Optional[Mission] = None
 
+# Whether the autopilot keeps its home location as mission item 0. ArduPilot
+# does, and MAVLink's MISSION_CURRENT.total EXCLUDES such a home item, so with
+# the wire-view cache (home included) ArduPilot reports total = len(cache) - 1:
+# in SITL a 4-item upload (home + 3 waypoints) downloads as 4 and streams
+# total=3. Comparing total against len(cache) made every ArduPilot mission look
+# stale, so current_mission_item was never published (keelson #177). PX4 keeps
+# home outside the mission, so total = len(cache). Set from the boot HEARTBEAT;
+# None (no live autopilot, e.g. tlog replay) accepts either convention.
+_HOME_IS_MISSION_ITEM_0: Optional[bool] = None
+
+
+def _set_home_is_mission_item_0(value: Optional[bool]) -> None:
+    global _HOME_IS_MISSION_ITEM_0
+    _HOME_IS_MISSION_ITEM_0 = value
+
+
+def _expected_mission_totals(n_items: int) -> set:
+    """The MISSION_CURRENT.total values consistent with a cached mission of
+    ``n_items`` wire items."""
+    if _HOME_IS_MISSION_ITEM_0 is True:
+        return {n_items - 1}
+    if _HOME_IS_MISSION_ITEM_0 is False:
+        return {n_items}
+    return {n_items, n_items - 1}
+
 
 def _set_cached_mission(mission: Optional[Mission]) -> None:
     global _CACHED_MISSION
@@ -825,7 +786,7 @@ def map_mission_current(msg, ts: int) -> Mapping:
     if mission is None or not mission.items:
         return
     total = getattr(msg, "total", 0)
-    if total and total != len(mission.items):
+    if total and total not in _expected_mission_totals(len(mission.items)):
         logger.debug(
             "MISSION_CURRENT total=%d disagrees with cached mission length %d "
             "— cache stale, skipping current_mission_item",
@@ -847,6 +808,40 @@ def map_mission_current(msg, ts: int) -> Mapping:
     yield "current_mission_item", "", enclose(payload.SerializeToString())
 
 
+# ArduPilot's NAV_CONTROLLER_OUTPUT.xtrack_error is positive to PORT of the
+# track. Measured in SITL (Rover 4.5, a 90 deg starboard turn into an eastbound
+# leg, the overshoot north of the track): xtrack_error was +2.19 m where the
+# geometric cross-track from GLOBAL_POSITION_INT was 2.20 m to port, and the two
+# were equal and opposite on every sample of the leg. keelson's convention,
+# shared with RouteExecution.xtd_m, is +starboard / -port, so the value is
+# negated. A sign-flipped cross-track on a track-keeping display is actively
+# dangerous rather than merely wrong: change this only against a new SITL run.
+ARDUPILOT_XTRACK_SIGN_TO_STARBOARD = -1.0
+
+
+def map_nav_controller_output(msg, ts: int) -> Mapping:
+    # The autopilot's own view of mission progress: the authoritative versions of
+    # values a consumer would otherwise recompute from position and the route.
+    # ArduPilot sends this only while it is navigating (AUTO, GUIDED to a
+    # position, RTL, ...): SITL showed none in HOLD or MANUAL, even when
+    # requested with set_message_interval, and a steady stream in AUTO with
+    # nobody asking. Its absence therefore means "not navigating", not a fault.
+    #
+    # `nav_bearing` is deliberately NOT published: it is the heading the
+    # controller is commanding, not a bearing to the waypoint, and it is not
+    # what a track display wants. `alt_error`, `aspd_error` and the roll/pitch
+    # demands are irrelevant to a surface vessel.
+    yield "cross_track_distance_m", "", enclose_from_float(
+        ARDUPILOT_XTRACK_SIGN_TO_STARBOARD * msg.xtrack_error, timestamp=ts
+    )
+    yield "waypoint_distance_m", "", enclose_from_float(
+        float(msg.wp_dist), timestamp=ts
+    )
+    yield "waypoint_bearing_north_deg", "", enclose_from_float(
+        float(msg.target_bearing) % 360.0, timestamp=ts
+    )
+
+
 # Dispatch table. Keyed by MAVLink message-name string (msg.get_type()).
 MESSAGE_HANDLERS: dict[str, Callable[..., Mapping]] = {
     "HEARTBEAT": map_heartbeat,
@@ -865,6 +860,7 @@ MESSAGE_HANDLERS: dict[str, Callable[..., Mapping]] = {
     "BATTERY_STATUS": map_battery_status,
     "POSITION_TARGET_GLOBAL_INT": map_position_target_global_int,
     "MISSION_CURRENT": map_mission_current,
+    "NAV_CONTROLLER_OUTPUT": map_nav_controller_output,
 }
 
 # Static, parser-supported subject vocabulary — every subject any MESSAGE_HANDLERS
@@ -872,6 +868,7 @@ MESSAGE_HANDLERS: dict[str, Callable[..., Mapping]] = {
 # autopilot actually streams. Declared unconditionally per capability
 # semantics. Kept in sync manually with the `yield` sites in `map_*` above.
 MAVLINK_SUPPORTED_SUBJECTS = (
+    "emergency_stop_state",  # published by the emergency stop latch, not a map_* site
     "vehicle_mode",
     "vehicle_armed",
     "vehicle_state",
@@ -910,6 +907,9 @@ MAVLINK_SUPPORTED_SUBJECTS = (
     "battery_temperature_celsius",
     "navigation_target",
     "current_mission_item",
+    "cross_track_distance_m",
+    "waypoint_distance_m",
+    "waypoint_bearing_north_deg",
 )
 
 
@@ -1393,6 +1393,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "subscriptions are installed.",
     )
     parser.add_argument(
+        "--control-config",
+        type=Path,
+        default=None,
+        help="Path to a YAML control config (protocols/control_ownership.yaml): "
+        "ranks, may_reset and control groups with per-axis on_stale, "
+        "stale_after_s and slew. With it, only a group's owner may set the "
+        "control mapping or call the group's procedures, and control is "
+        "moved with control_ownership/v1. Without it, any caller may set the "
+        "mapping (today's behaviour).",
+    )
+    parser.add_argument(
         "--strict-rates",
         action="store_true",
         help="Raise RuntimeError when an injection-mapping trigger subject's "
@@ -1489,6 +1500,10 @@ class _AxisRuntime:
 # (~3 s).
 _DEFAULT_MAX_AXIS_AGE_S: float = 1.0
 
+# Emission period with a control config: a fixed-rate emitter applies each
+# axis's on_stale and slew limit, instead of emitting per sample.
+_EMIT_PERIOD_S: float = 0.1
+
 
 class ControlAxisState:
     """Owns the live per-axis subscriber set + emits MAVLink
@@ -1527,12 +1542,31 @@ class ControlAxisState:
         # log line per transition instead of per skipped sample.
         self._emitting: bool = False
         self._lock = threading.Lock()
+        # Output gate: while it returns True nothing is emitted, whatever
+        # mapping is installed. Wired to the emergency stop latch, so a
+        # mapping installed by a call that raced a STOP drives nothing.
+        self.blocked: Callable[[], bool] = lambda: False
+        # Control ownership (--control-config). None: today's behaviour,
+        # sample-driven emission with the caller's dead-man. Set: exact
+        # streams only, and the emitter thread applies on_stale and slew.
+        self.ownership = None
+        # Per-axis output in [-1, 1] as last sent, for the slew limit.
+        self._outputs: dict[str, float] = {}
+        self._released: bool = True
+        self._emit_last: float = 0.0
+        self._emitter: Optional[threading.Thread] = None
+        self._emitter_stop = threading.Event()
 
     def set_mapping(self, mapping: ControlAxisMapping) -> None:
         """Replace the active mapping atomically. Validates axis names
         and channel availability; raises ValueError on unknown axes."""
         # Validate up-front so partial-apply isn't possible.
-        for axis_name in mapping.axes:
+        if self.ownership is not None:
+            # A control config requires one exact stream per axis.
+            check_exact_mapping(mapping)
+        for axis_name, axis_cfg in mapping.axes.items():
+            if not axis_cfg.subject:
+                raise ValueError(f"axis {axis_name!r} has empty subject")
             if axis_name not in RECOGNISED_AXES:
                 raise ValueError(
                     f"unknown axis {axis_name!r}; recognised: {sorted(RECOGNISED_AXES)}"
@@ -1544,16 +1578,52 @@ class ControlAxisState:
                     f"to be resolved (channel autodetect didn't run?)"
                 )
 
-        # Undeclare any current subscribers, then install new ones.
+        # Declare the new subscribers first, then swap the set in one step
+        # under the lock and undeclare the old ones: the emitter never sees
+        # a half-installed set, and a sample still queued for an old
+        # subscriber is dropped by _on_sample (bound to its runtime).
+        new_axes: dict[str, _AxisRuntime] = {}
+        try:
+            for axis_name, axis_cfg in mapping.axes.items():
+                entity_id = axis_cfg.entity_id or self._args.entity_id
+                subject = axis_cfg.subject
+                source_id = axis_cfg.source_id or "**"
+                key = keelson.construct_pubsub_key(
+                    self._args.realm,
+                    entity_id,
+                    subject,
+                    source_id,
+                )
+                logger.info(
+                    "control axis %s: subscribing to %s " "(unipolar=%s invert=%s)",
+                    axis_name,
+                    key,
+                    axis_cfg.unipolar,
+                    axis_cfg.invert,
+                )
+                runtime = _AxisRuntime(
+                    name=axis_name,
+                    config=ControlAxis(
+                        entity_id=entity_id,
+                        subject=subject,
+                        source_id=source_id,
+                        unipolar=axis_cfg.unipolar,
+                        invert=axis_cfg.invert,
+                    ),
+                    subscriber=None,
+                )
+                runtime.subscriber = self._session.declare_subscriber(
+                    key,
+                    lambda sample, _rt=runtime: self._on_sample(_rt, sample),
+                )
+                new_axes[axis_name] = runtime
+        except Exception:
+            self._undeclare(new_axes.values())
+            raise
+
         with self._lock:
-            for axis in self._axes.values():
-                try:
-                    axis.subscriber.undeclare()
-                except Exception:  # noqa: BLE001
-                    logger.exception(
-                        "Failed to undeclare axis %s subscriber", axis.name
-                    )
-            self._axes.clear()
+            old_axes = list(self._axes.values())
+            self._axes = new_axes
             self._min_interval_s = mapping.min_interval_s
             # proto3 0 = "unset" — substitute the connector default. There
             # is no way to express "no dead-man" by design; see the proto
@@ -1563,61 +1633,145 @@ class ControlAxisState:
                 if mapping.max_axis_age_s > 0
                 else _DEFAULT_MAX_AXIS_AGE_S
             )
+            if self.ownership is not None and (
+                mapping.max_axis_age_s > 0 or mapping.min_interval_s > 0
+            ):
+                logger.info(
+                    "max_axis_age_s=%.2f and min_interval_s=%.2f ignored: the "
+                    "control config's stale_after_s and the fixed-rate emitter "
+                    "apply",
+                    mapping.max_axis_age_s,
+                    mapping.min_interval_s,
+                )
             self._last_emit_at = 0.0
             self._emitting = False
+        self._undeclare(old_axes)
 
-        for axis_name, axis_cfg in mapping.axes.items():
-            entity_id = axis_cfg.entity_id or self._args.entity_id
-            subject = axis_cfg.subject
-            source_id = axis_cfg.source_id or "**"
-            if not subject:
-                raise ValueError(f"axis {axis_name!r} has empty subject")
-            key = keelson.construct_pubsub_key(
-                self._args.realm,
-                entity_id,
-                subject,
-                source_id,
-            )
-            logger.info(
-                "control axis %s: subscribing to %s " "(unipolar=%s invert=%s)",
-                axis_name,
-                key,
-                axis_cfg.unipolar,
-                axis_cfg.invert,
-            )
-            normalised = ControlAxis(
-                entity_id=entity_id,
-                subject=subject,
-                source_id=source_id,
-                unipolar=axis_cfg.unipolar,
-                invert=axis_cfg.invert,
-            )
-            sub = self._session.declare_subscriber(
-                key,
-                lambda sample, _axis=axis_name: self._on_sample(_axis, sample),
-            )
-            with self._lock:
-                self._axes[axis_name] = _AxisRuntime(
-                    name=axis_name,
-                    config=normalised,
-                    subscriber=sub,
-                )
+    @staticmethod
+    def _undeclare(runtimes) -> None:
+        for axis in runtimes:
+            if axis.subscriber is None:
+                continue
+            try:
+                axis.subscriber.undeclare()
+            except Exception:  # noqa: BLE001
+                logger.exception("Failed to undeclare axis %s subscriber", axis.name)
 
     def get_mapping(self) -> ControlAxisMapping:
         # max_axis_age_s reflects the *effective* dead-man window — if
         # the caller set 0 to mean "default", the substituted 1.0 surfaces
         # here so the operator can see what's actually gating emission.
         with self._lock:
+            axes = {name: axis.config for name, axis in self._axes.items()}
+            if self.ownership is not None:
+                # Neither applies under a control config: report them unset.
+                return ControlAxisMapping(axes=axes)
             return ControlAxisMapping(
-                axes={name: axis.config for name, axis in self._axes.items()},
+                axes=axes,
                 min_interval_s=self._min_interval_s,
                 max_axis_age_s=self._max_axis_age_s,
             )
 
     def close(self) -> None:
+        self._emitter_stop.set()
+        if self._emitter is not None:
+            self._emitter.join(timeout=2.0)
         self.set_mapping(ControlAxisMapping())
 
-    def _on_sample(self, axis_name: str, sample: "zenoh.Sample") -> None:
+    # -- with a control config ---------------------------------------------
+
+    def start_emitter(self) -> None:
+        """Start the fixed-rate emitter (control config only)."""
+        self._emit_last = time.monotonic()
+        self._emitter = threading.Thread(
+            target=self._emit_loop, name="control-axis-emitter", daemon=True
+        )
+        self._emitter.start()
+
+    def _emit_loop(self) -> None:
+        while not self._emitter_stop.wait(_EMIT_PERIOD_S):
+            try:
+                self.emit_tick()
+            except Exception:  # noqa: BLE001
+                logger.exception("control axis emitter failed")
+
+    def emit_tick(self, now: Optional[float] = None) -> None:
+        """One RC_CHANNELS_OVERRIDE from the ownership's view of each axis:
+        live follows its stream, stale applies on_stale (hold the last
+        output, or neutral), unconnected releases the channel. Every change
+        of output is slew-limited. Nothing is sent while blocked."""
+        ownership = self.ownership
+        now = time.monotonic() if now is None else now
+        dt = max(0.0, now - self._emit_last)
+        self._emit_last = now
+        if self.blocked():
+            self._outputs.clear()
+            self._released = True
+            return
+        Input = ControlOwnershipState.Axis.Input
+        OnStale = ControlOwnershipState.Axis.OnStale
+        channels = [0] * 8
+        driving = False
+        with self._lock:
+            for name in RECOGNISED_AXES:
+                group = ownership.config.group_of_axis(name)
+                if group is None:
+                    continue
+                axis_cfg = group.axes[name]
+                state = ownership.axis_input(name, now)
+                runtime = self._axes.get(name)
+                if state == Input.INPUT_NONE:
+                    self._outputs.pop(name, None)
+                    continue
+                previous = self._outputs.get(name, 0.0)
+                if runtime is None:
+                    # Being swapped out: release the channel, keep the slew
+                    # memory in case it comes back.
+                    continue
+                if state == Input.INPUT_LIVE and runtime.last_value is not None:
+                    target = _scale_axis_value(
+                        runtime.last_value,
+                        unipolar=runtime.config.unipolar,
+                        invert=runtime.config.invert,
+                    )
+                elif state == Input.INPUT_LIVE or (
+                    axis_cfg.on_stale == OnStale.ON_STALE_HOLD
+                ):
+                    # Live with no sample yet (a fresh connection): hold until
+                    # the first one, so a handover has no gap.
+                    target = previous
+                else:
+                    target = 0.0
+                if axis_cfg.slew_pct_per_s is not None:
+                    step = axis_cfg.slew_pct_per_s / 100.0 * dt
+                    target = previous + max(-step, min(step, target - previous))
+                self._outputs[name] = target
+                channel = getattr(self._args, RECOGNISED_AXES[name], None)
+                if channel is not None and 1 <= channel <= 8:
+                    channels[channel - 1] = _pwm_from_unit(target)
+                    driving = True
+        if not driving:
+            if self._released:
+                return
+            # One frame of zeros hands every channel back at once, rather
+            # than waiting for the autopilot's override timeout.
+            self._released = True
+        else:
+            self._released = False
+        self._send_override(channels)
+
+    def _send_override(self, channels: list[int]) -> None:
+        try:
+            self._mav.mav.rc_channels_override_send(
+                self._args.target_system,
+                0,  # target component (0 = any)
+                *channels,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Failed to send RC_CHANNELS_OVERRIDE")
+
+    def _on_sample(self, runtime: "_AxisRuntime", sample: "zenoh.Sample") -> None:
+        axis_name = runtime.name
         try:
             _, _, payload_bytes = keelson.uncover(bytes(sample.payload.to_bytes()))
             msg = TimestampedFloat()
@@ -1629,10 +1783,17 @@ class ControlAxisState:
         now = time.time()
         with self._lock:
             axis = self._axes.get(axis_name)
-            if axis is None:
+            if axis is not runtime:
+                # A sample still queued for a subscriber already swapped out.
                 return
             axis.last_value = float(msg.value)
             axis.last_received_at = now
+            if self.ownership is not None:
+                # The emitter sends; a sample only refreshes the axis.
+                self.ownership.sample(axis_name)
+                return
+            if self.blocked():
+                return
             # Throttle gate.
             if (
                 self._min_interval_s > 0.0
@@ -1796,6 +1957,11 @@ def open_mavlink(url: str, source_system: int, source_component: int, baud: int)
     kwargs = {
         "source_system": source_system,
         "source_component": source_component,
+        # Pinned, not left to pymavlink: 2.4.50 changed the default from ardupilotmega to
+        # "all", which decodes ~50 more message types into hooks and subscribers that used
+        # to arrive as BAD_DATA. This connector's tables and set_message_interval's name
+        # lookup are ardupilotmega (mavlink_dialect above), so the connection must be too.
+        "dialect": "ardupilotmega",
     }
     if url.startswith("tlog:"):
         url = url.removeprefix("tlog:")
@@ -2805,16 +2971,39 @@ def _install_injection_mappings(
 # with the traceback, and never escapes to the callback thread).
 
 
+# Procedures served while the emergency stop is latched: reads, and the
+# legacy emergency_stop itself. Every other procedure is an act and is refused
+# with INVALID_STATE until reset (protocols/emergency_stop.yaml).
+_SERVED_WHILE_LATCHED = frozenset(
+    {
+        "get_param",
+        "list_params",
+        "download_mission",
+        "get_control_mapping",
+        "emergency_stop",
+    }
+)
+
+
 def _build_rpc_handlers(
     handlers: dict[str, Callable[..., None]],
     mav,
     args: argparse.Namespace,
     target_component: int,
+    estop: Optional[EmergencyStopLatch] = None,
+    ownership: Optional[ControlOwnership] = None,
+    interface: Optional[str] = None,
 ) -> dict[str, Callable[[RpcOp], None]]:
-    return {
-        proc: functools.partial(handler, mav, args, target_component=target_component)
-        for proc, handler in handlers.items()
-    }
+    built = {}
+    for proc, handler in handlers.items():
+        bound = functools.partial(handler, mav, args, target_component=target_component)
+        if ownership is not None and interface is not None:
+            # Inside the latch guard: a latched stop refuses first.
+            bound = ownership.gate(f"{interface}/v1/{proc}", bound)
+        if estop is not None and proc not in _SERVED_WHILE_LATCHED:
+            bound = estop.guard(bound)
+        built[proc] = bound
+    return built
 
 
 def _setup_rpc_queryables(
@@ -2822,6 +3011,8 @@ def _setup_rpc_queryables(
     args: argparse.Namespace,
     mav,
     target_component: int,
+    estop: Optional[EmergencyStopLatch] = None,
+    ownership: Optional[ControlOwnership] = None,
 ) -> list:
     """Serve every RPC interface the connector implements, one
     :func:`serve_rpc` call per ``(interface, version)``. Each call declares
@@ -2837,7 +3028,9 @@ def _setup_rpc_queryables(
             responder_id=args.source_id,
             interface=interface,
             version="v1",
-            handlers=_build_rpc_handlers(handlers, mav, args, target_component),
+            handlers=_build_rpc_handlers(
+                handlers, mav, args, target_component, estop, ownership, interface
+            ),
             log=logger,
         )
         queryables.extend(server.queryables)
@@ -3679,6 +3872,23 @@ def _handle_set_cruise_speed(mav, args, op: RpcOp, target_component: int) -> Non
     )
 
 
+def _handle_set_propulsion_order(mav, args, op: RpcOp, target_component: int) -> None:
+    # Served because vehicle_navigation/v1 is advertised whole (serve_rpc's
+    # full-interface rule), but not mapped: nothing is sent to the autopilot
+    # until a MAVLink standing-speed mapping has been validated in SITL. In
+    # particular a speed is not forwarded as MAV_CMD_DO_CHANGE_SPEED, which is
+    # set_cruise_speed's leg speed and not a standing order.
+    req = SetPropulsionOrderRequest()
+    req.ParseFromString(op.request_bytes)
+    op.query.reply(
+        op.reply_key,
+        SetPropulsionOrderResponse(
+            result=CommandResult.COMMAND_RESULT_UNSUPPORTED,
+            detail="set_propulsion_order: no MAVLink standing speed mapping yet",
+        ).SerializeToString(),
+    )
+
+
 def _handle_set_steering_order(mav, args, op: RpcOp, target_component: int) -> None:
     # Served because vehicle_navigation/v1 is advertised whole (serve_rpc's
     # full-interface rule), but not mapped: nothing is sent to the autopilot
@@ -3690,6 +3900,21 @@ def _handle_set_steering_order(mav, args, op: RpcOp, target_component: int) -> N
         SetSteeringOrderResponse(
             result=CommandResult.COMMAND_RESULT_UNSUPPORTED,
             detail="set_steering_order: no MAVLink course/heading-hold mapping yet",
+        ).SerializeToString(),
+    )
+
+
+def _handle_set_station_order(mav, args, op: RpcOp, target_component: int) -> None:
+    # Served because vehicle_navigation/v1 is advertised whole (serve_rpc's
+    # full-interface rule), but not mapped: nothing is sent to the autopilot
+    # until a MAVLink station-keeping mapping has been validated in SITL.
+    req = SetStationOrderRequest()
+    req.ParseFromString(op.request_bytes)
+    op.query.reply(
+        op.reply_key,
+        SetStationOrderResponse(
+            result=CommandResult.COMMAND_RESULT_UNSUPPORTED,
+            detail="set_station_order: no MAVLink station-keeping mapping yet",
         ).SerializeToString(),
     )
 
@@ -3779,8 +4004,41 @@ _FLIGHT_TERMINATION_UNSUPPORTED_TYPES = frozenset(
 )
 
 
-def _handle_emergency_stop(mav, args, op: RpcOp, target_component: int) -> None:
-    EmergencyStopRequest().ParseFromString(op.request_bytes)
+# The cut is retried until the autopilot accepts it: a lost frame on a lossy
+# link must not leave the vehicle armed behind a LATCHED state.
+_CUT_ATTEMPTS = 3
+_CUT_ACK_TIMEOUT_S = 1.0
+# With the cut's worst case (3 s) this keeps a stop's reply inside the 5 s a
+# stopper waits.
+_HOLD_ATTEMPTS = 2
+_HOLD_ACK_TIMEOUT_S = 0.75
+
+
+def _cut_outputs(mav, args, target_component: int):
+    """Cut the autopilot's outputs, retrying until accepted (at most
+    ``_CUT_ATTEMPTS`` times). Returns the last (CommandResult, raw, detail)
+    and logs an error if the cut was never accepted."""
+    for attempt in range(1, _CUT_ATTEMPTS + 1):
+        result, raw, detail = _cut_outputs_once(mav, args, target_component)
+        if result == CommandResult.COMMAND_RESULT_ACCEPTED:
+            return result, raw, detail
+        logger.warning(
+            "Emergency stop cut attempt %d/%d not accepted: %s",
+            attempt,
+            _CUT_ATTEMPTS,
+            detail,
+        )
+    logger.error(
+        "Emergency stop cut NOT accepted after %d attempts; the vehicle may "
+        "still be armed. Stop again to retry. Last outcome: %s",
+        _CUT_ATTEMPTS,
+        detail,
+    )
+    return result, raw, detail
+
+
+def _cut_outputs_once(mav, args, target_component: int):
+    """One cut command and its ACK. Returns (CommandResult, raw, detail)."""
     vehicle_type = getattr(args, "_vehicle_type", None)
     if vehicle_type in _FLIGHT_TERMINATION_UNSUPPORTED_TYPES:
         # ArduPilot Rover (ground rover / surface boat) does not implement
@@ -3791,7 +4049,9 @@ def _handle_emergency_stop(mav, args, op: RpcOp, target_component: int) -> None:
         _send_arm_disarm(
             mav, args.target_system, target_component, arm=False, force=True
         )
-        result, raw, ack_detail = _wait_command_ack(mav, cmd, timeout=2.0)
+        result, raw, ack_detail = _wait_command_ack(
+            mav, cmd, timeout=_CUT_ACK_TIMEOUT_S
+        )
         detail = "rover/boat: force-disarm (COMPONENT_ARM_DISARM force)"
         if ack_detail:
             detail = f"{detail}; {ack_detail}"
@@ -3804,11 +4064,122 @@ def _handle_emergency_stop(mav, args, op: RpcOp, target_component: int) -> None:
             cmd,
             1.0,
         )
-        result, raw, detail = _wait_command_ack(mav, cmd, timeout=2.0)
+        result, raw, detail = _wait_command_ack(mav, cmd, timeout=_CUT_ACK_TIMEOUT_S)
+    return result, raw, detail
+
+
+def _hold_after_cut(mav, args, target_component: int) -> None:
+    """Leave any mode that follows an order, so a mission or target accepted
+    before the stop cannot resume on re-arming (spec §1 rules 6 and 8).
+    Rover/boat only: the other classes get flight termination. Never raises,
+    and runs after the cut, so it can neither delay nor fail it."""
+    if (
+        getattr(args, "_vehicle_type", None)
+        not in _FLIGHT_TERMINATION_UNSUPPORTED_TYPES
+    ):
+        return
+    detail = "the autopilot has no HOLD mode"
+    try:
+        mode_id = (mav.mode_mapping() or {}).get("HOLD")
+        if isinstance(mode_id, int):
+            cmd = mavlink_dialect.MAV_CMD_DO_SET_MODE
+            for _ in range(_HOLD_ATTEMPTS):
+                _send_command_long(
+                    mav,
+                    args.target_system,
+                    target_component,
+                    cmd,
+                    float(mavlink_dialect.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED),
+                    float(mode_id),
+                )
+                result, _, detail = _wait_command_ack(
+                    mav, cmd, timeout=_HOLD_ACK_TIMEOUT_S
+                )
+                if result == CommandResult.COMMAND_RESULT_ACCEPTED:
+                    return
+                detail = detail or f"result {CommandResult.Name(result)}"
+    except Exception:  # noqa: BLE001
+        logger.exception("Emergency stop: switching to HOLD failed")
+        detail = "see the exception above"
+    logger.error(
+        "Emergency stop: HOLD mode NOT confirmed (%s); an order accepted before "
+        "the stop may resume after reset and arming. Stop again to retry.",
+        detail,
+    )
+
+
+def _check_control_config(config: ControlConfig) -> None:
+    """What mavlink2keelson needs of a control config, beyond the SDK's
+    checks: only the axes it drives, all in one group, and that group gating
+    set_control_mapping (otherwise anyone could connect streams to them)."""
+    with_axes = [g for g in config.groups.values() if g.axes]
+    for group in with_axes:
+        unknown = set(group.axes) - set(RECOGNISED_AXES)
+        if unknown:
+            raise ControlConfigError(
+                f"groups.{group.name}.axes: {sorted(unknown)} not driven by "
+                f"mavlink2keelson; recognised: {sorted(RECOGNISED_AXES)}"
+            )
+    if len(with_axes) > 1:
+        raise ControlConfigError(
+            "mavlink2keelson drives one RC override: put every axis in one group"
+        )
+    if with_axes and not with_axes[0].gates("vehicle_control/v1/set_control_mapping"):
+        raise ControlConfigError(
+            f"groups.{with_axes[0].name}.procedures must list "
+            f"vehicle_control/v1/set_control_mapping"
+        )
+
+
+def _make_estop_cut(mav, args, target_component: int, control_axis_state):
+    """The latch's cut action: drop every control-axis connection, cut the
+    autopilot's outputs, then leave any mode that follows an order. Safe to
+    repeat."""
+
+    def _cut() -> None:
+        ownership = getattr(args, "_ownership", None)
+        if ownership is not None:
+            ownership.disconnect_all()
+        else:
+            control_axis_state.set_mapping(ControlAxisMapping())
+        _cut_outputs(mav, args, target_component)
+        _hold_after_cut(mav, args, target_component)
+
+    return _cut
+
+
+def _handle_emergency_stop(mav, args, op: RpcOp, target_component: int) -> None:
+    """Legacy vehicle_lifecycle/v1 emergency_stop (deprecated; use
+    emergency_stop/v1). Latches the same latch if it is clear, so a STOP
+    latched through emergency_stop/v1 keeps its request_id, then cuts for the
+    reply's outcome."""
+    EmergencyStopRequest().ParseFromString(op.request_bytes)
+    estop: Optional[EmergencyStopLatch] = getattr(args, "_estop", None)
+    if estop is not None and not estop.latched:
+        estop.trigger(uuid.uuid4().hex)
+    result, raw, detail = _cut_outputs(mav, args, target_component)
     op.query.reply(
         op.reply_key,
         EmergencyStopResponse(
             result=result, raw_autopilot_result=raw, detail=detail
+        ).SerializeToString(),
+    )
+
+
+def _handle_crash_stop(mav, args, op: RpcOp, target_component: int) -> None:
+    """MAVLink has no crash-stop manoeuvre (full astern until stopped; keelson
+    VehicleNavigation.crash_stop). Answer UNSUPPORTED rather than substitute:
+    a force-disarm is emergency_stop, and a neutral hold is set_mode, and
+    neither takes the way off her."""
+    CrashStopRequest().ParseFromString(op.request_bytes)
+    op.query.reply(
+        op.reply_key,
+        CrashStopResponse(
+            result=CommandResult.COMMAND_RESULT_UNSUPPORTED,
+            detail=(
+                "no MAVLink crash stop: use emergency_stop to cut propulsion, "
+                "or set_mode HOLD to go neutral"
+            ),
         ).SerializeToString(),
     )
 
@@ -3997,10 +4368,37 @@ def _handle_set_control_mapping(
         )
         return
     control_axis_state = args._control_axis_state
+    ownership: Optional[ControlOwnership] = getattr(args, "_ownership", None)
     try:
-        control_axis_state.set_mapping(req)
+        if ownership is not None:
+            # Recorded by the ownership, and refused if the caller lost
+            # control while the SYSID_MYGCS read above ran.
+            ownership.set_mapping(
+                ownership.group_for("vehicle_control/v1/set_control_mapping"),
+                req,
+                op.caller,
+            )
+        else:
+            control_axis_state.set_mapping(req)
+    except PermissionError as exc:
+        op.reply_err(
+            f"set_control_mapping: {exc}", ErrorResponse.Code.PERMISSION_DENIED
+        )
+        return
     except ValueError as exc:
-        op.reply_err(f"set_control_mapping: {exc}")
+        op.reply_err(f"set_control_mapping: {exc}", ErrorResponse.Code.INVALID_ARGUMENT)
+        return
+    # A STOP may have latched while this call was past the guard (the
+    # SYSID_MYGCS read above takes time). The latch is set before its cut
+    # runs, so either the cut cleared this mapping or this check sees the
+    # latch: a mapping never survives a STOP into the reset.
+    estop: Optional[EmergencyStopLatch] = getattr(args, "_estop", None)
+    if estop is not None and estop.latched:
+        if ownership is not None:
+            ownership.disconnect_all()
+        else:
+            control_axis_state.set_mapping(ControlAxisMapping())
+        op.reply_err("emergency stop latched", ErrorResponse.Code.INVALID_STATE)
         return
     op.query.reply(op.reply_key, ControlAxisMappingAck().SerializeToString())
 
@@ -4122,8 +4520,11 @@ _RPC_HANDLERS_BY_INTERFACE: dict[str, dict[str, Callable[..., None]]] = {
     },
     "vehicle_navigation": {
         "set_navigation_target": _handle_set_navigation_target,
+        "set_station_order": _handle_set_station_order,
+        "set_propulsion_order": _handle_set_propulsion_order,
         "set_cruise_speed": _handle_set_cruise_speed,
         "set_steering_order": _handle_set_steering_order,
+        "crash_stop": _handle_crash_stop,
     },
     "vehicle_lifecycle": {
         "arm": _handle_arm,
@@ -4187,6 +4588,24 @@ def run(args: argparse.Namespace) -> int:
             injection_config.summarise(injection_mappings),
         )
 
+    control_config: Optional[ControlConfig] = None
+    if args.control_config is not None:
+        control_config = load_control_config(args.control_config)
+        _check_control_config(control_config)
+        logger.info(
+            "Loaded control config from %s: groups %s",
+            args.control_config,
+            sorted(control_config.groups),
+        )
+    else:
+        logger.warning(
+            "No --control-config: any caller may set the control mapping, "
+            "and nothing publishes the connections in force"
+        )
+    liveliness_subjects = list(MAVLINK_SUPPORTED_SUBJECTS)
+    if control_config is not None:
+        liveliness_subjects += ["control_ownership", "control_ownership_event"]
+
     rate_limits: dict[str, Tuple[float, float]] = {}
     for m in injection_mappings:
         band = INJECTION_RATE_LIMITS.get(m.spec.mavlink_message)
@@ -4214,17 +4633,17 @@ def run(args: argparse.Namespace) -> int:
     with (
         GracefulShutdown() as shutdown,
         zenoh.open(conf) as session,
-        # Subject-level tokens only — the 7 RPC interface tokens
+        # Subject-level tokens only — the 8 RPC interface tokens
         # (vehicle_param, mavlink_command, vehicle_navigation,
         # vehicle_lifecycle, vehicle_mission, vehicle_geofence,
-        # vehicle_control) are declared by serve_rpc() below, one per
+        # vehicle_control, emergency_stop) are declared by serve_rpc() below, one per
         # interface.
         declare_liveliness(
             session,
             args.realm,
             args.entity_id,
             args.source_id,
-            pubsub_subjects=MAVLINK_SUPPORTED_SUBJECTS,
+            pubsub_subjects=liveliness_subjects,
         ),
     ):
         logger.info("Declared liveliness tokens (source + subjects)")
@@ -4276,6 +4695,8 @@ def run(args: argparse.Namespace) -> int:
             logger.info("Outgoing HEARTBEAT disabled (--heartbeat-interval 0)")
 
         control_axis_state: Optional[ControlAxisState] = None
+        estop: Optional[EmergencyStopLatch] = None
+        ownership: Optional[ControlOwnership] = None
         rpc_queryables: list = []
         try:
             # Wait for the first HEARTBEAT before reading params — the
@@ -4290,6 +4711,9 @@ def run(args: argparse.Namespace) -> int:
             # lack flight termination). MAV_TYPE is fixed for a connection,
             # so capturing it once from the boot HEARTBEAT is sufficient.
             args._vehicle_type = int(boot_hb.type)
+            _set_home_is_mission_item_0(
+                boot_hb.autopilot == mavlink_dialect.MAV_AUTOPILOT_ARDUPILOTMEGA
+            )
             logger.info(
                 "Vehicle identified from HEARTBEAT: MAV_TYPE=%d, autopilot=%d",
                 boot_hb.type,
@@ -4297,6 +4721,14 @@ def run(args: argparse.Namespace) -> int:
             )
 
             args.steering_channel, args.throttle_channel = _resolve_channels(mav, args)
+            if control_config is not None:
+                for group in control_config.groups.values():
+                    for axis in group.axes:
+                        if getattr(args, RECOGNISED_AXES[axis], None) is None:
+                            raise RuntimeError(
+                                f"control config axis {axis!r}: its RC channel "
+                                f"could not be resolved"
+                            )
 
             # manual_control's RC_CHANNELS_OVERRIDE is silently dropped by
             # ArduPilot unless --source-system matches SYSID_MYGCS — warn
@@ -4323,8 +4755,47 @@ def run(args: argparse.Namespace) -> int:
             # RPC queryables — every downlink command path goes through
             # here. Each queryable's callback runs synchronously on its own
             # dedicated Zenoh callback thread.
+            # Emergency stop latch (emergency_stop/v1): served before the
+            # other RPCs so their acts are guarded from the first call.
+            estop = EmergencyStopLatch(
+                session,
+                base_path=args.realm,
+                entity_id=args.entity_id,
+                source_id=args.source_id,
+                cut=_make_estop_cut(
+                    mav, args, args.target_component, control_axis_state
+                ),
+                log=logger,
+            )
+            if control_config is not None:
+                # Created before the latch serves, so its cut and the
+                # reset's may_reset gate see the ownership from the first call.
+                ownership = ControlOwnership(
+                    session,
+                    base_path=args.realm,
+                    entity_id=args.entity_id,
+                    source_id=args.source_id,
+                    config=control_config,
+                    connect=lambda group, mapping: control_axis_state.set_mapping(
+                        mapping if mapping is not None else ControlAxisMapping()
+                    ),
+                    guard=estop.guard,
+                    latched=lambda: estop.latched,
+                    log=logger,
+                )
+                control_axis_state.ownership = ownership
+                args._ownership = ownership
+                estop.may_reset = ownership.may_reset
+            estop.serve()
+            args._estop = estop
+            control_axis_state.blocked = lambda: estop.latched
+
+            if ownership is not None:
+                ownership.serve()
+                control_axis_state.start_emitter()
+
             rpc_queryables = _setup_rpc_queryables(
-                session, args, mav, args.target_component
+                session, args, mav, args.target_component, estop, ownership
             )
 
             # Recv runs on its own thread; the main thread polls the rate
@@ -4370,6 +4841,10 @@ def run(args: argparse.Namespace) -> int:
                     q.undeclare()
                 except Exception:  # noqa: BLE001
                     pass
+            if ownership is not None:
+                ownership.close()
+            if estop is not None:
+                estop.close()
             shutdown.request()
             recv_thread.join(timeout=max(2.0, args.recv_timeout + 0.5))
             with _HOOK_LOCK:

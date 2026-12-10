@@ -2,6 +2,7 @@ import { Envelope } from './Envelope';
 import SUBJECTS from './subjects.json';
 import INTERFACES from './interfaces.json';
 import QOS from './qos.json';
+import SUBJECT_KEYS from './subject_keys.json';
 import { MessageType, messageTypeRegistry as payloadsRegistry } from './payloads/typeRegistry';
 import { serviceDefinitions } from './interfaces/serviceRegistry';
 import './payloads';
@@ -14,6 +15,21 @@ const KEELSON_BASE_KEY_FORMAT = "{base_path}/@v0/{entity_id}"
 const KEELSON_PUB_SUB_KEY_FORMAT = KEELSON_BASE_KEY_FORMAT + "/pubsub/{subject}/{source_id}"
 const KEELSON_REQ_REP_KEY_FORMAT = KEELSON_BASE_KEY_FORMAT + "/@rpc/{interface}/{version}/{procedure}/{source_id}"
 const KEELSON_RPC_INTERFACE_LIVELINESS_KEY_FORMAT = KEELSON_BASE_KEY_FORMAT + "/@rpc/{interface}/{version}/*/{source_id}"
+
+// RPC attachment keys (protocol-specification.md §3.8). The attachment is a
+// zenoh-ext serialized map of string keys to string values. This SDK does not
+// depend on zenoh; serialize with zenoh-ts:
+//
+//   import { zserialize, ZS } from "@eclipse-zenoh/zenoh-ts/ext";
+//   const attachment = zserialize(
+//       new Map([[ATTACHMENT_CALLER, "roc-gbg/console/2"], [ATTACHMENT_OPERATOR, "carl"]]),
+//       ZS.map(ZS.string(), ZS.string()));
+//   session.get(key, { payload, attachment });
+
+/** The calling process: "{entity_id}/{source_id}", e.g. "roc-gbg/console/2". A claim. */
+export const ATTACHMENT_CALLER = "caller";
+/** The person at the caller, e.g. "carl". Audit only: never grants or refuses. */
+export const ATTACHMENT_OPERATOR = "operator";
 
 // An interface version chunk is v{N} with N a positive integer.
 function isValidInterfaceVersion(version: string): boolean {
@@ -302,6 +318,34 @@ export function qosFor(subject: string): QoSProfile {
     return { name, ...fields };
 }
 
+// SUBJECT KEYS (subject_keys.yaml): is a subject's key a producer's stream, or a
+// record a router storage holds? A client discovering keys uses isRecordSubject
+// to keep stored records out of its list of streams.
+export interface SubjectKey {
+    key: string;      // the tail after `{subject}/`, e.g. "{producer}"
+    shape: "stream" | "instance" | "slot";
+    storage: "none" | "latest" | "history";
+}
+
+const SUBJECT_KEYS_DEFAULT: SubjectKey[] =
+    (SUBJECT_KEYS as any).default ?? [{ key: "{producer}", shape: "stream", storage: "none" }];
+const SUBJECT_KEYS_BY_SUBJECT: Record<string, SubjectKey[]> = (SUBJECT_KEYS as any).subjects ?? {};
+
+/** Every key template of a subject; the default stream if it is not listed. */
+export function getSubjectKeys(subject: string): SubjectKey[] {
+    return [...(SUBJECT_KEYS_BY_SUBJECT[subject] ?? SUBJECT_KEYS_DEFAULT)];
+}
+
+/** True if any of the subject's keys is a record (an instance or a slot). */
+export function isRecordSubject(subject: string): boolean {
+    return getSubjectKeys(subject).some(k => k.shape !== "stream");
+}
+
+/** True if a deployment must store any of the subject's keys. */
+export function isStoredSubject(subject: string): boolean {
+    return getSubjectKeys(subject).some(k => k.storage !== "none");
+}
+
 // PAYLOADS
 export function getProtobufClassFromTypeName(typeName: string) {
     return payloadsRegistry.get(typeName)
@@ -330,3 +374,6 @@ export function encloseFromTypeName(typeName: string, payloadValue: any) {
 
     return undefined;
 }
+
+// ROUTE HELPERS (§6 choreography) — see routes.ts
+export * from "./routes";

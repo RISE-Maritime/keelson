@@ -1,0 +1,26 @@
+syntax = "proto3";
+package keelson;
+
+// Who holds a role, performs a task or controls a resource. A claim: nothing
+// on the bus authenticates it (#383).
+//
+// `caller` is the station or system as a keelson identity, the same value an
+// RPC carries in its `caller` attachment (protocol-specification.md §3.8).
+// `operator` is the person at it, recorded but never ranked: persons at one
+// station share its authority.
+message Holder {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_PERSON = 1;
+    KIND_AUTOMATION = 2;
+  }
+  // Left unspecified where nobody configures it. Readers must accept unknown
+  // values, shown by number.
+  Kind kind = 1;
+
+  // "{entity_id}/{source_id}": "roc-gbg/console/2", "sv-aurora/nav".
+  string caller = 2;
+
+  // The person at the caller, "carl". Empty for automation or when unknown.
+  string operator = 3;
+}

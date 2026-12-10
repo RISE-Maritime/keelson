@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from keelson.payloads.Primitives_pb2 import TimestampedFloat
+from keelson.payloads.VesselOutline_pb2 import VesselOutline
 from mcap.reader import make_reader
 
 
@@ -136,6 +137,10 @@ def test_platform_geometry_publishes_correct_topic(
         "length_over_all_m": 25.0,
         "breadth_over_all_m": 8.0,
         "draught_max_m": 3.2,
+        "vessel_outlines": {
+            "waterline": {"coordinates_m": [[12, 0], [-9, 3], [-9, -3]]},
+            "complex_max": {"coordinates_m": [[13, 0], [-9, 4], [-9, -4], [13, 0]]},
+        },
     }
 
     config_path = temp_dir / "platform.json"
@@ -207,6 +212,17 @@ def test_platform_geometry_publishes_correct_topic(
         assert draughts, "draught_max_m should have been published"
         # The recorder stores the payload, unwrapped from its envelope.
         assert TimestampedFloat.FromString(draughts[0]).value == pytest.approx(3.2)
+
+        outline_prefix = "test-realm/@v0/test-vessel/pubsub/vessel_outline_m/geometry"
+        for name, points in {
+            "waterline": [(12, 0), (-9, 3), (-9, -3)],
+            "complex_max": [(13, 0), (-9, 4), (-9, -4)],
+        }.items():
+            topic = f"{outline_prefix}/{name}"
+            assert topic in topics
+            _, _, message = next(reader.iter_messages(topics=[topic]))
+            outline = VesselOutline.FromString(message.data)
+            assert [(p.x, p.y) for p in outline.points] == points
 
 
 @pytest.mark.e2e

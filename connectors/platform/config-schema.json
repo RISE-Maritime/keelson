@@ -55,7 +55,7 @@
     "operational_limits": {
       "type": "object",
       "title": "Operational Limits",
-      "description": "Operational envelope of this platform. Used by supervision and mission planning systems.",
+      "description": "Capability envelope of this platform: what it was validated to do (trials, type approval), context-free. Used by supervision and mission planning systems. A route's limits are passage restrictions and never widen this; capability conditioned on context is a separate, versioned artifact (keelson #226, #413; protocol specification §6.8 item 8).",
       "properties": {
         "max_speed_knots": { "type": "number", "minimum": 0 },
         "max_wind_speed_mps": { "type": "number", "minimum": 0 },
@@ -134,6 +134,10 @@
       "type": "object",
       "title": "Vessel Outlines",
       "description": "Named hull cross-section polygons in body-frame coordinates (meters relative to CCRP). Keys are outline names (e.g. complex_max, waterline, above_waterline_1m). Coordinate convention: X = forward (bow), Y = starboard.",
+      "propertyNames": {
+        "minLength": 1,
+        "not": { "pattern": "[^A-Za-z0-9_.-]" }
+      },
       "additionalProperties": {
         "type": "object",
         "properties": {
@@ -150,7 +154,7 @@
               "maxItems": 2
             },
             "minItems": 3,
-            "description": "Closed polygon ring of [x_forward_m, y_starboard_m] points relative to CCRP."
+            "description": "Polygon ring of [x_forward_m, y_starboard_m] points relative to CCRP. The closing vertex is optional."
           }
         },
         "required": ["coordinates_m"],

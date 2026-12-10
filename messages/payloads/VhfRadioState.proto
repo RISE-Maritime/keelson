@@ -1,0 +1,135 @@
+syntax = "proto3";
+
+package keelson;
+
+import "google/protobuf/timestamp.proto";
+
+// The state of one marine VHF radiotelephone, as the radio itself confirms it.
+//
+// Roles, lifecycle and rules: protocols/vhf_radio.yaml. The interface that
+// changes it is vhf_radio/v1 (interfaces/VhfRadio.proto).
+//
+// ONE KEY PER RADIO. The entity is the station the radio is fitted to (a
+// vessel, a shore station); the source_id is the radio, e.g. `vhf_1`:
+//
+//   rise/@v0/<station>/pubsub/vhf_radio_state/vhf_1
+//
+// The radio is the only writer. It publishes on every change and on a
+// heartbeat, so a late subscriber gets a first value and a silent radio reads
+// as a radio that is gone, never as a radio that is idle.
+//
+// THE RADIO IS AUTHORITATIVE. A client shows what this message says, never
+// what it asked for: a channel picked in a UI is not selected until it arrives
+// here, and a push-to-talk pressed in a UI is not transmitting until
+// ptt_state says TRANSMITTING. That is the rule that keeps an operator from
+// believing a call went out when it did not.
+//
+// Contract, not implementation. A simulated radio (Slipway's virtual VHF) and
+// a connector in front of a physical radio serve the same message.
+
+// Why a push-to-talk grant ended. Shared with VhfEvent.
+enum VhfReleaseReason {
+  VHF_RELEASE_REASON_UNSPECIFIED = 0;
+  // The holder released it (release_ptt).
+  VHF_RELEASE_REASON_RELEASED = 1;
+  // The holder stopped renewing within the lease (renew_ptt). This is the
+  // watchdog's answer to a client that hung, crashed or lost its link while
+  // keyed: the radio unkeys on its own clock.
+  VHF_RELEASE_REASON_LEASE_EXPIRED = 2;
+  // The transmission reached max_transmit_s, the radio's time-out timer.
+  // Renewing does not extend it.
+  VHF_RELEASE_REASON_MAX_DURATION = 3;
+  // The holder's audio session closed or failed.
+  VHF_RELEASE_REASON_DISCONNECTED = 4;
+  // The session the radio belongs to paused, stopped or was reset. A
+  // physical radio never reports these.
+  VHF_RELEASE_REASON_SESSION_PAUSED = 5;
+  VHF_RELEASE_REASON_SESSION_STOPPED = 6;
+  VHF_RELEASE_REASON_SESSION_RESET = 7;
+  // The radio is shutting down.
+  VHF_RELEASE_REASON_SHUTDOWN = 8;
+}
+
+// Who may transmit on a radio right now, and until when.
+message VhfPttGrant {
+  // The client holding this radio's push-to-talk: one, at most.
+  string holder_id = 1;
+  // Names this grant. renew_ptt and release_ptt must quote it, so a release
+  // that arrives late cannot end a newer grant.
+  string grant_id = 2;
+  google.protobuf.Timestamp granted_at = 3;
+  // Unkeyed at this instant unless renewed first.
+  google.protobuf.Timestamp lease_expires_at = 4;
+  // Unkeyed at this instant whatever happens: granted_at + max_transmit_s.
+  google.protobuf.Timestamp max_until = 5;
+}
+
+message VhfRadioState {
+  google.protobuf.Timestamp timestamp = 1;
+
+  // The radio, as in the source_id.
+  string radio_id = 2;
+  // What the station is called on the air ("Workboat Bravo", "Gothenburg VTS").
+  string station_name = 3;
+
+  // Whether the radio can be used, and if not, why.
+  enum Availability {
+    AVAILABILITY_UNSPECIFIED = 0;
+    AVAILABILITY_AVAILABLE = 1;
+    // A simulated radio outside a running session: none is loaded, it is
+    // stopped, or it is paused. Nothing is transmitted or received.
+    AVAILABILITY_NO_SESSION = 2;
+    AVAILABILITY_SESSION_STOPPED = 3;
+    AVAILABILITY_SESSION_PAUSED = 4;
+    // The radio reports a fault of its own.
+    AVAILABILITY_FAULT = 5;
+  }
+  Availability availability = 4;
+
+  // The ITU channel selected, as confirmed by the radio (ITU-R M.1084
+  // numbering, e.g. 16). 0 only while unavailable with no channel at all.
+  uint32 channel = 5;
+  // The channels this radio may select. All simplex in this version.
+  repeated uint32 channels = 6;
+
+  // The transmitter. A simplex radio that is transmitting does not receive.
+  enum PttState {
+    PTT_STATE_UNSPECIFIED = 0;
+    // Nobody holds push-to-talk.
+    PTT_STATE_IDLE = 1;
+    // A client holds it, and its audio is not (yet) reaching the radio.
+    PTT_STATE_GRANTED = 2;
+    // A client holds it and the radio is putting its audio on the air:
+    // audio from the holder arrived within the last half second. The only
+    // value on which a client may say "transmitting".
+    PTT_STATE_TRANSMITTING = 3;
+  }
+  PttState ptt_state = 7;
+  // Set whenever ptt_state is GRANTED or TRANSMITTING.
+  VhfPttGrant ptt = 8;
+
+  // Another radio's carrier is on this radio's channel. Never true while this
+  // radio transmits.
+  bool receiving = 9;
+
+  // How many audio sessions (clients with a headset on this radio) are open.
+  uint32 audio_sessions = 10;
+
+  // Why the last grant ended; UNSPECIFIED before the first one.
+  VhfReleaseReason last_release_reason = 11;
+
+  // The watchdog's limits: a grant not renewed within lease_ms ends, and no
+  // transmission lasts longer than max_transmit_s.
+  uint32 lease_ms = 12;
+  uint32 max_transmit_s = 13;
+
+  // The session the radio belongs to, when it belongs to one (a simulation
+  // run). Empty for a physical radio. Audio never crosses sessions.
+  string session_id = 14;
+
+  // What is behind the radio, for the record: "virtual" for a simulated one.
+  string backend = 15;
+
+  // Restarts at 0 with the radio's process. A drop is a restart, not a gap.
+  uint64 sequence = 16;
+}

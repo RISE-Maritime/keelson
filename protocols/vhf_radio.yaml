@@ -1,0 +1,271 @@
+# Protocol specification — see docs/protocol-specification.md §8.
+# Source of truth for docs/protocols/vhf_radio.md (generated).
+
+name: vhf_radio
+title: VHF radio
+status: proposed
+
+purpose: |
+  Operating a marine VHF radiotelephone from somewhere other than its front
+  panel: a ROC console talking through a vessel's radio, an instructor
+  playing a VTS station, a simulator giving every simulated vessel a radio of
+  its own. The operator selects a channel, holds push-to-talk, speaks, and
+  hears what the radio hears.
+
+  **The radio is authoritative.** It confirms every change on
+  `vhf_radio_state`, and a console shows that, never what it asked for. A
+  channel is selected when the radio says so; a call is going out when
+  `ptt_state` says TRANSMITTING, which needs both a grant and the holder's
+  audio actually arriving at the radio. Pressing a button in a UI is neither.
+
+  **Push-to-talk is an exclusive lease per radio, watched by the radio.** One
+  client at a time may key a radio. The grant must be renewed, has a hard
+  ceiling (the time-out timer every real VHF has), and ends when the holder's
+  audio session ends. The radio's own clock ends it; a client that hangs
+  while keyed does not keep the transmitter keyed.
+
+  **Audio is media, not bus traffic.** `open_audio` exchanges a WebRTC offer
+  and answer over keelson, and the voice then travels as one Opus track,
+  directly between client and radio. keelson carries the control and the
+  record -- the state, and a `vhf_event` for every key-up, channel change and
+  refusal -- and never a voice frame.
+
+  Payloads: `VhfRadioState`, `VhfPttGrant`, `VhfReleaseReason`
+  (`messages/payloads/VhfRadioState.proto`) and `VhfEvent`
+  (`messages/payloads/VhfEvent.proto`). Interface: `vhf_radio/v1`
+  (`interfaces/VhfRadio.proto`). First implementation: Slipway's virtual VHF,
+  which serves simulated radios; a connector in front of a physical radio is
+  expected to serve the same interface.
+
+roles:
+  radio:
+    description: >
+      One per radio. Serves `vhf_radio/v1` under its station's entity with its
+      own source_id (`vhf_1`), publishes `vhf_radio_state` and `vhf_event`,
+      runs the push-to-talk watchdog, and decides whose audio goes on the air
+      and what is heard. The only writer of its state.
+  operator:
+    description: >
+      A console with a headset on the radio: opens an audio session, selects
+      channels, holds and releases push-to-talk. Displays the radio's state.
+    reads: [vhf_radio_state]
+  observer:
+    description: >
+      A recorder, an instructor's view, an evaluator. Reads both subjects and
+      acts on nothing.
+    reads: [vhf_radio_state, vhf_event]
+  world:
+    description: >
+      A simulator that knows what no single radio can -- that two radios
+      keyed on one channel at once. Publishes collision events under its own
+      truth source. Absent on a real installation.
+
+keys:
+  - subject: vhf_radio_state
+    payload: keelson.VhfRadioState
+    key: "{producer}"
+    shape: instance
+    storage: none
+    rate: on every change plus a heartbeat (1 s in the first implementation)
+  - subject: vhf_event
+    payload: keelson.VhfEvent
+    key: "{producer}"
+    shape: instance
+    storage: none
+    rate: one sample per event
+
+key_notes: |
+  **One key per radio.** `{entity_id}` is the station the radio is fitted to
+  and `{producer}` is the radio, e.g.
+  `rise/@v0/sim-workboat-bravo/pubsub/vhf_radio_state/vhf_1`; the same
+  source_id is the responder of its `vhf_radio/v1` procedures. A station with
+  two radios has `vhf_1` and `vhf_2`.
+
+  **The world's collision events** ride `vhf_event` under the simulator's own
+  entity and its truth source, e.g. `rise/@v0/sim-slipway/pubsub/vhf_event/truth`,
+  because they are a fact about the world and not something a radio reports.
+
+  `vhf_radio_state` is `elevated` (a lost sample is a TX lamp that lies until
+  the next heartbeat); `vhf_event` is `background`, an audit stream that must
+  arrive but that nothing waits on.
+
+actions:
+  # vhf_radio/v1
+  get_state:
+    by: [operator, observer]
+    rpc: vhf_radio/v1
+    note: The same VhfRadioState the radio publishes.
+  open_audio:
+    by: operator
+    rpc: vhf_radio/v1
+    note: A WebRTC offer in, an answer and an audio_session_id out. Non-trickle. One bidirectional Opus track.
+  close_audio:
+    by: operator
+    rpc: vhf_radio/v1
+    note: Ends the session. A grant tied to it ends with reason DISCONNECTED.
+  set_channel:
+    by: operator
+    rpc: vhf_radio/v1
+    note: A channel from the radio's plan. INVALID_STATE while the radio is keyed.
+  request_ptt:
+    by: operator
+    rpc: vhf_radio/v1
+    note: >
+      Names the client's open audio session. PERMISSION_DENIED while another
+      client holds it or the radio is unavailable; nothing is queued.
+  renew_ptt:
+    by: operator
+    rpc: vhf_radio/v1
+    note: Extends the lease by lease_ms. Never past max_until.
+  release_ptt:
+    by: operator
+    rpc: vhf_radio/v1
+    note: Quotes the grant_id, so a late release cannot end a newer grant.
+
+  # vhf_radio_state
+  publish_state:
+    by: radio
+    publish: vhf_radio_state
+    note: On every change, and on the heartbeat.
+  report_idle:
+    by: radio
+    publish: vhf_radio_state
+    sets: {ptt_state: PTT_STATE_IDLE}
+    note: Nobody holds push-to-talk. last_release_reason says how the last grant ended.
+  report_granted:
+    by: radio
+    publish: vhf_radio_state
+    sets: {ptt_state: PTT_STATE_GRANTED}
+    note: A client holds push-to-talk; its audio is not reaching the radio.
+  report_transmitting:
+    by: radio
+    publish: vhf_radio_state
+    sets: {ptt_state: PTT_STATE_TRANSMITTING}
+    note: The holder's audio arrived within the last half second and is on the air.
+
+  # watchdog, on no wire
+  lease_lapses:
+    by: radio
+    clock: lease_ms after the last grant or renewal, on the radio's own clock
+    note: The radio ends the grant with LEASE_EXPIRED.
+  time_out:
+    by: radio
+    clock: max_transmit_s after granted_at, on the radio's own clock
+    note: The radio ends the grant with MAX_DURATION, however recently it was renewed.
+
+  # vhf_event
+  log_event:
+    by: radio
+    publish: vhf_event
+    note: One per thing that happened -- channel change, grant, refusal, release, TX and RX edges, audio sessions.
+  log_collision:
+    by: world
+    publish: vhf_event
+    sets: {kind: KIND_COLLISION_STARTED}
+    note: Under the world's truth source, never a radio's. COLLISION_ENDED when one of them stops.
+
+lifecycle:
+  - subject: vhf_radio_state
+    payload: keelson.VhfRadioState
+    states:
+      - {name: idle, field: ptt_state, is: PTT_STATE_IDLE}
+      - {name: granted, field: ptt_state, is: PTT_STATE_GRANTED}
+      - {name: transmitting, field: ptt_state, is: PTT_STATE_TRANSMITTING}
+    transitions:
+      - {to: idle, action: report_idle, note: The radio comes up.}
+      - {from: idle, to: granted, action: report_granted, note: request_ptt accepted.}
+      - {from: granted, to: transmitting, action: report_transmitting, note: The holder's audio reaches the radio.}
+      - {from: transmitting, to: granted, action: report_granted, note: "The holder is silent for half a second, still keyed."}
+      - {from: granted, to: idle, action: report_idle, note: "release_ptt, the lease lapsing, the time-out, the audio session closing, or the session pausing, stopping or resetting."}
+      - {from: transmitting, to: idle, action: report_idle, note: The same causes.}
+
+flows:
+  make_a_call:
+    description: >
+      An operator puts a headset on the radio, keys it, speaks, and unkeys.
+      Every step the console shows came from the radio.
+    steps:
+      - {action: open_audio, note: "The reply carries the answer and the radio's state."}
+      - {action: set_channel, note: Optional. The reply is the state with the new channel.}
+      - {action: request_ptt, guard: "ptt_state is IDLE and availability is AVAILABLE", note: The reply carries the grant.}
+      - {action: report_granted}
+      - {action: report_transmitting, note: "The first moment the console may say TX."}
+      - {action: renew_ptt, note: "Repeated, well inside lease_ms, while the button is held."}
+      - {action: release_ptt, note: The button is let go.}
+      - {action: report_idle, note: last_release_reason RELEASED.}
+
+  radio_busy:
+    description: A second client tries to key a radio someone else holds.
+    steps:
+      - {action: publish_state, note: "ptt_state GRANTED or TRANSMITTING, ptt.holder_id another client."}
+      - {action: request_ptt, note: PERMISSION_DENIED. Nothing is queued.}
+      - {action: log_event, note: PTT_DENIED.}
+
+  client_lost_while_keyed:
+    description: >
+      The holder's console freezes or its link drops with the button down.
+      The radio unkeys on its own clock, and nothing resumes when the console
+      comes back.
+    steps:
+      - {action: renew_ptt, note: The last one received.}
+      - {action: lease_lapses}
+      - {action: report_idle, note: "last_release_reason LEASE_EXPIRED, or DISCONNECTED if the audio session failed first."}
+      - {action: open_audio, note: "The console reconnects. It holds no grant, and must not request one until the operator presses again."}
+
+  doubled_call:
+    description: >
+      Two stations key on the same channel at once. Each transmitter keeps
+      transmitting; the stations listening hear both; a simulator records that
+      it happened.
+    steps:
+      - {action: report_transmitting, note: Station A.}
+      - {action: report_transmitting, note: "Station B, same channel. Neither receives the other."}
+      - {action: log_collision, note: "radio_ids names both."}
+
+  observe:
+    description: A recorder or an instructor's view.
+    steps:
+      - {action: publish_state, role: radio, note: The heartbeat a late subscriber starts from.}
+      - {action: log_event, role: radio}
+
+invariants:
+  - >-
+    **At most one holder per radio.** `ptt.holder_id` names one client or
+    none; a request while it names another is refused, never queued.
+  - >-
+    **The radio ends every grant on its own clock.** Lease expiry and the
+    time-out are the radio's watchdog, independent of any client and of any
+    RPC arriving. A grant never outlives `max_until`.
+  - >-
+    **Nothing resumes.** A grant that ended, for any reason, is gone. A
+    reconnecting client is silent until it requests again, and a console
+    requests only on a fresh press.
+  - >-
+    **TRANSMITTING is the radio's word.** It needs a grant and the holder's
+    audio arriving. A console says "transmitting" on this value only.
+  - >-
+    **Only the holder is on the air.** The radio forwards a client's
+    microphone only while that client holds push-to-talk; anyone else's audio
+    is dropped at the radio.
+  - >-
+    **A simplex radio that transmits does not receive.** `receiving` is false
+    and its loudspeaker silent while `ptt_state` is TRANSMITTING.
+  - >-
+    **Audio never crosses sessions.** A simulated radio hears only radios with
+    the same `session_id`.
+  - >-
+    **`sequence` restarts at 0 with the radio's process** on `vhf_radio_state`.
+
+not_solved: |
+  - **Range and propagation.** Whether one radio hears another depends here
+    on channel and session alone. Distance, antenna height, terrain and the
+    capture effect are a radio model's business, not the protocol's.
+  - **Duplex channels, DSC, dual watch and scanning.** This version is simplex
+    voice on one channel at a time.
+  - **Who may use a radio.** Any client that can reach the bus can open a
+    session and key it. client_id is self-declared; the lease stops two
+    well-behaved consoles colliding and nothing else.
+  - **Recording the audio.** `vhf_event` records that a call happened and
+    when; the voice itself is not on the bus. A recorder that needs it
+    subscribes as a client, or the radio records it itself.
+  - **A physical radio's power, squelch and volume.** Not modelled yet.
