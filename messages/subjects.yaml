@@ -399,6 +399,13 @@ radio_earfcn:                           keelson.TimestampedInt    # Downlink car
 radio_band:                             keelson.TimestampedString
 radio_access_technology:                keelson.TimestampedString # LTE, NR, WCDMA, ...
 
+# Marine VHF radiotelephone. ONE KEY PER RADIO: the entity is the station it is
+# fitted to, the source_id is the radio (vhf_1). The radio confirms its own state;
+# a client shows it, never its request. See messages/payloads/VhfRadioState.proto,
+# VhfEvent.proto and protocols/vhf_radio.yaml.
+vhf_radio_state:                        keelson.VhfRadioState  # on change + heartbeat
+vhf_event:                              keelson.VhfEvent       # append-only: key-ups, channel changes, refusals
+
 timestamp:                              keelson.TimestampedTimestamp 
 
 # PASHR - RT300 proprietary roll and pitch sentence accuracy estimates
