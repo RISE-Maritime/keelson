@@ -77,11 +77,11 @@ Further, the [`zenoh-cli`](https://pypi.org/project/zenoh-cli) (also written in 
     # (e.g. AIS-tracked vessels). The pubsub/** wildcard alone does not cross
     # the verbatim @target chunk. See protocol specification §2.1.3.
     sub_own = session.declare_subscriber(
-        "my_realm/v0/my_vessel/pubsub/**",
+        "my_realm/@v0/my_vessel/pubsub/**",
         on_sample,
     )
     sub_targets = session.declare_subscriber(
-        "my_realm/v0/my_vessel/pubsub/**/@target/**",
+        "my_realm/@v0/my_vessel/pubsub/**/@target/**",
         on_sample,
     )
 
