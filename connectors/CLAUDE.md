@@ -57,8 +57,8 @@ Review it against the rules there:
   force (no default subscriptions, no wildcards, no discovery);
 - a connection is made by deployment config or by an act (an RPC), never by
   the executor itself;
-- it publishes the connections in force (SHOULD now, MUST once control
-  ownership, #485, gives them a subject);
+- it publishes the connections in force that drive its outputs (the
+  `control_ownership` state, `keelson.scaffolding.ControlOwnership`);
 - it serves `emergency_stop/v1` (`keelson.scaffolding.EmergencyStopLatch`);
   a STOP removes connections made by acts and gates the outputs, while
   config connections stay.

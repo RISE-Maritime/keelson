@@ -1098,6 +1098,7 @@ def _start_sitl_connector(
     zenoh_endpoints,
     port: int,
     listen_endpoint: str | None = None,
+    extra_args: list | None = None,
 ):
     """Start mavlink2keelson against the given SITL port and return the process.
     Mirrors test_sitl_manual_control_drives_vehicle setup, minus the boot-time
@@ -1124,6 +1125,7 @@ def _start_sitl_connector(
     ]
     if listen_endpoint:
         args.extend(["--listen", listen_endpoint])
+    args.extend(extra_args or [])
     proc = connector_process_factory("mavlink", "mavlink2keelson", args)
     proc.start()
     # Wait for evidence the connector is actually publishing telemetry —
@@ -2358,5 +2360,132 @@ def test_sitl_emergency_stop_latches_and_reset_clears(
                 assert [s.state for s in states] == [EmergencyStopState.STATE_CLEAR]
                 assert _arm(session).result == _CR.COMMAND_RESULT_ACCEPTED
                 sub.undeclare()
+        finally:
+            mav_proc.stop()
+
+
+# ---------------------------------------------------------------------------
+# Control ownership (--control-config)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.e2e
+@sitl_required
+def test_sitl_control_ownership_gates_the_mapping(
+    connector_process_factory, temp_dir, zenoh_endpoints
+):
+    """With --control-config only the owner may set the mapping: a caller
+    without control is refused, requesting control installs its mapping in
+    the same step, and the state is published."""
+    import keelson
+    from keelson.interfaces import RpcError, invoke_procedure
+    from keelson.interfaces.ControlOwnership_pb2 import RequestControl
+    from keelson.payloads.ControlOwnershipState_pb2 import ControlOwnershipState
+
+    control = temp_dir / "control.yaml"
+    control.write_text(
+        "control:\n"
+        "  ranks: [drone-1/bridge, roc-gbg]\n"
+        "  may_reset: [drone-1/bridge]\n"
+        "  groups:\n"
+        "    motion:\n"
+        "      axes:\n"
+        "        steering: {on_stale: neutral, stale_after_s: 0.5}\n"
+        "        throttle: {on_stale: neutral, stale_after_s: 0.5}\n"
+        "      procedures: [vehicle_control/v1/set_control_mapping]\n"
+        "      fallback: {after_s: 2.0, owner: none}\n"
+    )
+    sitl_dir = temp_dir / "sitl"
+    sitl_dir.mkdir()
+    extra_params = temp_dir / "test_overrides.parm"
+    extra_params.write_text("SYSID_MYGCS 254\n")
+    instance = _free_sitl_instance()
+    roc1 = keelson.caller_attachment("roc-gbg", "console/1", "anna")
+    roc2 = keelson.caller_attachment("roc-gbg", "console/2", "bo")
+    mapping = ControlAxisMapping(
+        axes={
+            "steering": ControlAxis(subject="joystick_x_pct", source_id="gcs/1"),
+            "throttle": ControlAxis(subject="joystick_y_pct", source_id="gcs/1"),
+        }
+    )
+
+    def call(session, interface, procedure, request, attachment):
+        return invoke_procedure(
+            session,
+            "test",
+            "drone-1",
+            interface,
+            "v1",
+            procedure,
+            "mav/0",
+            request=request,
+            timeout=10.0,
+            attachment=attachment,
+        )
+
+    with _sitl_rover(sitl_dir, instance, extra_param_file=extra_params) as port:
+        mav_proc = _start_sitl_connector(
+            connector_process_factory,
+            zenoh_endpoints,
+            port,
+            listen_endpoint=zenoh_endpoints["listen"],
+            extra_args=["--control-config", str(control)],
+        )
+        try:
+            with _open_test_zenoh_session(zenoh_endpoints) as session:
+                states = []
+                sub = session.declare_subscriber(
+                    "test/@v0/drone-1/pubsub/control_ownership/mav/0/motion",
+                    lambda sample: states.append(
+                        ControlOwnershipState.FromString(
+                            keelson.uncover(bytes(sample.payload.to_bytes()))[2]
+                        )
+                    ),
+                )
+                # The RPCs are served shortly after telemetry starts flowing.
+                deadline = time.monotonic() + 20
+                while True:
+                    try:
+                        call(
+                            session,
+                            "vehicle_control",
+                            "set_control_mapping",
+                            mapping,
+                            roc1,
+                        )
+                    except TimeoutError:
+                        assert time.monotonic() < deadline, "RPCs never served"
+                        continue
+                    except RpcError as exc:
+                        assert exc.code_name == "PERMISSION_DENIED"
+                        break
+                    pytest.fail("a caller without control set the mapping")
+
+                state = call(
+                    session,
+                    "control_ownership",
+                    "request",
+                    RequestControl(request_id="r1", group="motion", mapping=mapping),
+                    roc1,
+                )
+                assert state.owner.caller == "roc-gbg/console/1"
+                assert {a.name: a.source_key for a in state.axes}["steering"].endswith(
+                    "joystick_x_pct/gcs/1"
+                )
+
+                with pytest.raises(RpcError) as refused:
+                    call(
+                        session, "vehicle_control", "set_control_mapping", mapping, roc2
+                    )
+                assert refused.value.code_name == "PERMISSION_DENIED"
+                call(session, "vehicle_control", "set_control_mapping", mapping, roc1)
+
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and not any(
+                    s.owner.caller == "roc-gbg/console/1" for s in states
+                ):
+                    time.sleep(0.2)
+                sub.undeclare()
+                assert any(s.owner.caller == "roc-gbg/console/1" for s in states)
         finally:
             mav_proc.stop()

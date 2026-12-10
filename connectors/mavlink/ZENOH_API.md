@@ -349,7 +349,60 @@ invocation before the new one is declared.
 | Field | Purpose |
 | --- | --- |
 | `min_interval_s` | Minimum interval between `RC_CHANNELS_OVERRIDE` emissions in seconds. Caps the wire rate when both axes update at the same producer cadence (default 0 = emit on every arrival). |
-| `max_axis_age_s` | If any mapped axis's last sample is older than this (wall clock), skip the emission. Lets the autopilot's RC override stream go silent and trip its failsafe when a producer dies. Default 0 = no staleness check. |
+| `max_axis_age_s` | If any mapped axis's last sample is older than this (wall clock), skip the emission. Lets the autopilot's RC override stream go silent and trip its failsafe when a producer dies. Default 0 = no staleness check. Ignored with `--control-config`. |
+
+### Control ownership (`--control-config`)
+
+With `--control-config <yaml>` the connector keeps and enforces who
+controls it (`protocols/control_ownership.yaml`). Without it, everything
+above holds unchanged: any caller may set the mapping.
+
+- **Owner only.** Only the owner of the group that lists
+  `vehicle_control/v1/set_control_mapping` may call it, and every other
+  procedure the config lists under a group is refused to anyone but that
+  group's owner (`ErrorResponse` `PERMISSION_DENIED`). Callers name
+  themselves with the `caller` attachment (`{entity_id}/{source_id}`,
+  protocol-specification.md §3.8).
+- **Moving control.** `control_ownership/v1` (`request`, `decline`,
+  `cancel`, `release`, `allow_takeover`, `take`) on
+  `{realm}/@v0/{entity_id}/@rpc/control_ownership/v1/{procedure}/{source_id}`.
+  A transfer carries the new owner's `ControlAxisMapping`: the old
+  subscribers are undeclared and the new ones declared in the same step.
+- **Exact streams.** Every axis must name a `subject` and an exact
+  `source_id`; an empty or wildcard `source_id` is `INVALID_ARGUMENT`.
+- **Fixed-rate emission.** `RC_CHANNELS_OVERRIDE` is sent every 0.1 s, not
+  per sample. A live axis follows its stream; a stale axis (no sample for
+  its `stale_after_s`) applies `on_stale`: `hold` repeats the last output,
+  `neutral` drives to 1500 µs. Every change is limited by `slew_pct_per_s`.
+  An axis with nothing connected releases its channel (0); when nothing is
+  connected at all, one all-zero frame is sent, then nothing.
+- **Fallback.** A connected axis silent for `fallback.after_s` passes the
+  group to its fallback owner and mapping, or to nobody.
+- **Emergency stop.** STOP removes the group's connections through the
+  ownership (owners stay); `reset` is accepted only from callers on
+  `may_reset`.
+- **State.** `control_ownership/{source_id}/{group}` (every change and every
+  5 s) and `control_ownership_event/{source_id}`.
+
+The connector drives one RC override, so every axis must sit in one group,
+and that group must list `vehicle_control/v1/set_control_mapping`; the
+connector refuses to start otherwise. Example:
+
+```yaml
+control:
+  ranks: [sv-aurora/bridge, [roc-gbg, roc-sth], sv-aurora/nav]
+  may_reset: [sv-aurora/bridge, roc-gbg]
+  groups:
+    motion:
+      axes:
+        steering: {on_stale: neutral, stale_after_s: 0.5, slew_pct_per_s: 40}
+        throttle: {on_stale: neutral, stale_after_s: 0.5, slew_pct_per_s: 20}
+      procedures: [vehicle_control/v1/set_control_mapping, vehicle_navigation/v1/*,
+                   vehicle_mission/v1/*, vehicle_lifecycle/v1/arm, vehicle_lifecycle/v1/set_mode]
+      fallback: {after_s: 2.0, owner: none}
+    limits:
+      procedures: [vehicle_geofence/v1/*]
+```
 
 ---
 
@@ -572,6 +625,7 @@ connector understood the request and asked the autopilot" → typed response;
 | `VehicleLifecycle` | `vehicle_lifecycle/v1` | `emergency_stop` | `EmergencyStopRequest` → `EmergencyStopResponse` (legacy; latches, see below) |
 | `EmergencyStop` | `emergency_stop/v1` | `stop` | `StopRequest` → `EmergencyStopState` |
 | `EmergencyStop` | `emergency_stop/v1` | `reset` | `ResetRequest` → `EmergencyStopState` |
+| `ControlOwnership` | `control_ownership/v1` | `request`, `decline`, `cancel`, `release`, `allow_takeover`, `take` | → `ControlOwnershipState` (only with `--control-config`) |
 | `VehicleLifecycle` | `vehicle_lifecycle/v1` | `save_params` | `SaveParamsRequest` → `SaveParamsResponse` |
 | `VehicleMission` | `vehicle_mission/v1` | `upload_mission` | `Mission` → `MissionUploadResponse` |
 | `VehicleMission` | `vehicle_mission/v1` | `download_mission` | `google.protobuf.Empty` → `Mission` |
