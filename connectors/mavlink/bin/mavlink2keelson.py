@@ -3939,6 +3939,10 @@ _FLIGHT_TERMINATION_UNSUPPORTED_TYPES = frozenset(
 # link must not leave the vehicle armed behind a LATCHED state.
 _CUT_ATTEMPTS = 3
 _CUT_ACK_TIMEOUT_S = 1.0
+# With the cut's worst case (3 s) this keeps a stop's reply inside the 5 s a
+# stopper waits.
+_HOLD_ATTEMPTS = 2
+_HOLD_ACK_TIMEOUT_S = 0.75
 
 
 def _cut_outputs(mav, args, target_component: int):
@@ -3995,6 +3999,46 @@ def _cut_outputs_once(mav, args, target_component: int):
     return result, raw, detail
 
 
+def _hold_after_cut(mav, args, target_component: int) -> None:
+    """Leave any mode that follows an order, so a mission or target accepted
+    before the stop cannot resume on re-arming (spec §1 rules 6 and 8).
+    Rover/boat only: the other classes get flight termination. Never raises,
+    and runs after the cut, so it can neither delay nor fail it."""
+    if (
+        getattr(args, "_vehicle_type", None)
+        not in _FLIGHT_TERMINATION_UNSUPPORTED_TYPES
+    ):
+        return
+    detail = "the autopilot has no HOLD mode"
+    try:
+        mode_id = (mav.mode_mapping() or {}).get("HOLD")
+        if isinstance(mode_id, int):
+            cmd = mavlink_dialect.MAV_CMD_DO_SET_MODE
+            for _ in range(_HOLD_ATTEMPTS):
+                _send_command_long(
+                    mav,
+                    args.target_system,
+                    target_component,
+                    cmd,
+                    float(mavlink_dialect.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED),
+                    float(mode_id),
+                )
+                result, _, detail = _wait_command_ack(
+                    mav, cmd, timeout=_HOLD_ACK_TIMEOUT_S
+                )
+                if result == CommandResult.COMMAND_RESULT_ACCEPTED:
+                    return
+                detail = detail or f"result {CommandResult.Name(result)}"
+    except Exception:  # noqa: BLE001
+        logger.exception("Emergency stop: switching to HOLD failed")
+        detail = "see the exception above"
+    logger.error(
+        "Emergency stop: HOLD mode NOT confirmed (%s); an order accepted before "
+        "the stop may resume after reset and arming. Stop again to retry.",
+        detail,
+    )
+
+
 def _check_control_config(config: ControlConfig) -> None:
     """What mavlink2keelson needs of a control config, beyond the SDK's
     checks: only the axes it drives, all in one group, and that group gating
@@ -4019,8 +4063,9 @@ def _check_control_config(config: ControlConfig) -> None:
 
 
 def _make_estop_cut(mav, args, target_component: int, control_axis_state):
-    """The latch's cut action: drop every control-axis connection, then cut
-    the autopilot's outputs. Safe to repeat."""
+    """The latch's cut action: drop every control-axis connection, cut the
+    autopilot's outputs, then leave any mode that follows an order. Safe to
+    repeat."""
 
     def _cut() -> None:
         ownership = getattr(args, "_ownership", None)
@@ -4029,6 +4074,7 @@ def _make_estop_cut(mav, args, target_component: int, control_axis_state):
         else:
             control_axis_state.set_mapping(ControlAxisMapping())
         _cut_outputs(mav, args, target_component)
+        _hold_after_cut(mav, args, target_component)
 
     return _cut
 

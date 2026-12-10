@@ -21,8 +21,7 @@ purpose: |
 
   **A latch, not an order.** A STOP latches the executor: it cuts its outputs
   (propulsion off, every connection made by an act removed, every standing
-  order ended) and refuses every act until
-  a RESET that names the latched STOP. The vessel is stopped if any executor
+  order ended) and refuses every act until a RESET that names the latched STOP. The vessel is stopped if any executor
   reports LATCHED; there is no vessel-wide stop state and nobody computes one
   on the bus.
 
@@ -159,7 +158,7 @@ invariants:
   - The latch is set before the cut starts, and acts are refused from that moment.
   - A RESET clears only the STOP it names.
   - A stop never changes who controls what, and a RESET never reconnects a stream.
-  - A stop ends every standing order. A RESET does not bring one back; only a new act does.
+  - A stop ends every standing order. Neither RESET nor arming brings one back, only a new order or an act that explicitly resumes it (spec §1 rule 8).
   - The vessel is stopped if any executor is latched. No process publishes a vessel-wide stop state.
   - The proto default (`STATE_UNSPECIFIED`) is never a state.
 

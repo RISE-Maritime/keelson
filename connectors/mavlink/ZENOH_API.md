@@ -747,7 +747,11 @@ socket; RPC handlers cannot stall telemetry.
 - **`emergency_stop/v1` `stop` / `reset`** — the latch
   (`protocols/emergency_stop.yaml`). `stop` drops every control-axis
   connection, then cuts the outputs as above, retrying up to 3 times (1 s
-  ACK wait each) and logging an error if the autopilot never accepts. Every
+  ACK wait each) and logging an error if the autopilot never accepts. On
+  rover/boat it then switches to `HOLD`, so a mission or target accepted
+  before the stop does not resume after reset and arming; the mission stays
+  stored, and selecting `AUTO` resumes it. An unconfirmed `HOLD` is logged as
+  an error. Every
   `stop` cuts again, also while latched, so stopping again retries. While
   latched no `RC_CHANNELS_OVERRIDE` is sent, whatever mapping exists. While latched every procedure
   except `get_param`, `list_params`, `download_mission`,

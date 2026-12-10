@@ -110,7 +110,8 @@ key_notes: |
 
   A fresh connection counts as live for `stale_after_s` from when it is made,
   and its axis holds the previous output (neutral if there was none) until
-  its first sample, so a handover has no gap. Without a sample by then it is stale like any other.
+  its first sample, so a handover has no gap. Without a sample by then it is
+  stale like any other.
 
 actions:
   request:
@@ -165,11 +166,14 @@ actions:
     note: The axis follows its stream again. Event LIVE. Same owner.
   reflex:
     by: executor
-    clock: a connected axis silent for fallback.after_s
+    clock: a connected axis silent for fallback.after_s, or the owner gone that long where the executor detects it
     note: >
       The group passes to the fallback owner and its mapping, or to nobody.
       The old owner's streams are disconnected; their return changes nothing,
-      and no order they displaced resumes.
+      and no order they displaced resumes. An owner that only gives orders has
+      no stream to go silent, so an executor MAY also fire when it detects
+      that the owner is gone, such as by its liveliness token disappearing. A
+      token never seen proves nothing: a client that only calls declares none.
   expire:
     by: executor
     clock: a pending request reaches its timeout
@@ -261,11 +265,14 @@ invariants:
   - A stop removes the connections made by acts. The fallback mapping held by the fallback owner is config and stays, blocked by the output gate until the reset.
   - No transfer is accepted while a stop is latched.
   - An entry sits in one rank only.
-  - An order that is driving survives a transfer unless its interface says otherwise.
-  - A displaced order never resumes by itself (spec §1 rule 8). Where a stream took over from an order, neither losing that stream nor the reflex brings the order back; a new act does.
+  - An order that is driving survives a handover or a take unless its interface says otherwise. When control passes by reflex or to nobody, the executor's failsafe may end it.
+  - A displaced order never resumes by itself (spec §1 rule 8). Where a stream took over from an order, neither losing that stream nor the reflex brings the order back, only a new order or an act that explicitly resumes it.
   - The deprecated vehicle_lifecycle/v1/emergency_stop is a stop, and no group gates it, not even by a wildcard.
 
 not_solved: |
+  **A lost owner without streams** keeps control wherever the executor does
+  not detect that the owner is gone; `mavlink2keelson` does not.
+
   **Restart.** Ownership is not kept across a restart of the executor: it
   starts with nobody in control, and the first ranked requester is granted.
 

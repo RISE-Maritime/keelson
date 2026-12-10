@@ -83,6 +83,7 @@ def _args(target_system=1, vehicle_type=None):
 def _fast_cut_ack(monkeypatch):
     # The emergency stop cut waits for an ACK per attempt; mocks never ACK.
     monkeypatch.setattr(mavlink2keelson, "_CUT_ACK_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(mavlink2keelson, "_HOLD_ACK_TIMEOUT_S", 0.01)
 
 
 def _make_op(request_msg, procedure: str):
@@ -728,6 +729,48 @@ class TestEmergencyStopLatch:
         assert latch.latched
         assert mav.mav.command_long_send.call_count == mavlink2keelson._CUT_ATTEMPTS
         assert any("NOT accepted" in r.message for r in caplog.records)
+
+    @staticmethod
+    def _commands(mav):
+        return [c.args[2] for c in mav.mav.command_long_send.call_args_list]
+
+    def test_stop_cuts_first_and_then_holds(self, caplog):
+        mav = _mock_mav()  # never ACKs: the cut fails, HOLD is still sent
+        mav.mode_mapping.return_value = {"MANUAL": 0, "HOLD": 4, "AUTO": 10}
+        args = _args(vehicle_type=mavlink_dialect.MAV_TYPE_SURFACE_BOAT)
+        latch = self._latch(mav, args, MagicMock())
+
+        with caplog.at_level("ERROR"):
+            latch.trigger("s-1")
+
+        disarm = mavlink_dialect.MAV_CMD_COMPONENT_ARM_DISARM
+        set_mode = mavlink_dialect.MAV_CMD_DO_SET_MODE
+        assert self._commands(mav) == (
+            [disarm] * mavlink2keelson._CUT_ATTEMPTS
+            + [set_mode] * mavlink2keelson._HOLD_ATTEMPTS
+        )
+        assert mav.mav.command_long_send.call_args.args[5] == pytest.approx(4.0)
+        assert any("HOLD mode NOT confirmed" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize("mapping", [None, {"MISSION": (29, 4, 4)}, "raises"])
+    def test_hold_unavailable_never_fails_the_stop(self, mapping, caplog):
+        mav = _mock_mav()
+        if mapping == "raises":
+            mav.mode_mapping.side_effect = RuntimeError("no heartbeat")
+        else:
+            mav.mode_mapping.return_value = mapping
+        args = _args(vehicle_type=mavlink_dialect.MAV_TYPE_GROUND_ROVER)
+        with caplog.at_level("ERROR"):
+            mavlink2keelson._hold_after_cut(mav, args, 0)
+        mav.mav.command_long_send.assert_not_called()
+        assert any("HOLD mode NOT confirmed" in r.getMessage() for r in caplog.records)
+
+    def test_hold_is_rover_and_boat_only(self):
+        mav = _mock_mav()
+        mav.mode_mapping.return_value = {"HOLD": 4}
+        args = _args(vehicle_type=mavlink_dialect.MAV_TYPE_QUADROTOR)
+        mavlink2keelson._hold_after_cut(mav, args, 0)
+        mav.mav.command_long_send.assert_not_called()
 
     def test_mapping_installed_past_the_guard_is_dropped_when_latched(
         self, monkeypatch
