@@ -319,6 +319,8 @@ A latitude/longitude pair is modelled by *what it claims*, not by which transpor
 
 > **NOTE:** free map rendering in Foxglove Studio is not a reason to model a plan as `LocationFix`. Conversion for display belongs at the visualization edge (e.g. the Foxglove bridge converting a route to foxglove types for drawing), not in the domain model.
 
+**Where a fix is measured.** On an own-ship `LocationFix`, `frame_id` names the frame in the publishing platform's `frame_transforms` at whose origin the fix was measured, and is empty when the publisher does not know that frame.
+
 The whole rule in one table:
 
 | Data | Parts independently useful? | Foreign authored artifact? | Verdict |

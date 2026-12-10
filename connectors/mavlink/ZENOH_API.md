@@ -228,6 +228,18 @@ from `GPS_RAW_INT`). They have different latency and reliability
 characteristics; consumers usually want the EKF-fused one. The raw fix is
 exposed for diagnostics and for the GPS-injection round-trip case.
 
+They are also measured at different places, and `LocationFix.frame_id` says
+where (protocol specification §2.2.1 "Where a fix is measured"). The EKF
+estimate is at the vehicle's body origin; set its frame with `--frame-id`. The
+raw fix is at the GNSS antenna; set its frame with `--gps-raw-frame-id`. Both
+flags name frames in the platform's `frame_transforms`. An empty value means
+the frame is unknown.
+
+**Wire compatibility.** The default `frame_id` for `location_fix` and
+`navigation_target` was `"wgs84"`. It is now empty. Consumers that matched
+that literal should use the existing WGS84 coordinate semantics and treat an
+empty frame as unknown.
+
 ---
 
 ## Subscribed inputs (downlink)
