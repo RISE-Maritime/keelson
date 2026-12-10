@@ -32,6 +32,9 @@ import "EmergencyStopState.proto";
 //   nothing. Connections made by an act are not restored: whoever drives
 //   must reconnect. Connections made by deployment config stay through the
 //   stop, held back by the output gate, and act again after the reset.
+// - An executor with a control config (protocols/control_ownership.yaml)
+//   accepts `reset` only from callers on its `may_reset` list, and refuses
+//   others with ErrorResponse PERMISSION_DENIED. `stop` is never restricted.
 // - The latch is not kept across an executor restart.
 //
 // Both procedures reply with the executor's state after the call, which it

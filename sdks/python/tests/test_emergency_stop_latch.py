@@ -164,3 +164,30 @@ def test_reset_rpc_with_latched_id_clears(latch):
     op = _op("reset", ResetRequest(request_id="s-1"))
     latch._handle_reset(op)
     assert _reply_state(op).state == CLEAR
+
+
+@pytest.mark.unit
+def test_reset_is_refused_to_callers_may_reset_does_not_allow(latch, cut):
+    latch.trigger("s1")
+    latch.may_reset = lambda op: op.caller == "sv-aurora/bridge"
+
+    refused = RpcOp(
+        query=MagicMock(),
+        procedure="reset",
+        reply_key="k",
+        request_bytes=ResetRequest(request_id="s1").SerializeToString(),
+        attachment={keelson.ATTACHMENT_CALLER: "roc-gbg/console/2"},
+    )
+    latch._handle_reset(refused)
+    assert _err_code(refused) == ErrorResponse.Code.PERMISSION_DENIED
+    assert latch.latched
+
+    allowed = RpcOp(
+        query=MagicMock(),
+        procedure="reset",
+        reply_key="k",
+        request_bytes=ResetRequest(request_id="s1").SerializeToString(),
+        attachment={keelson.ATTACHMENT_CALLER: "sv-aurora/bridge"},
+    )
+    latch._handle_reset(allowed)
+    assert _reply_state(allowed).state == CLEAR

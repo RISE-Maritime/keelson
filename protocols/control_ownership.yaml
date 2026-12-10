@@ -1,0 +1,272 @@
+# Protocol specification — see docs/protocol-specification.md §8.
+# Source of truth for docs/protocols/control_ownership.md (generated).
+
+name: control_ownership
+title: Control ownership
+status: proposed
+depends_on: [emergency_stop]
+
+purpose: |
+  Who an executor follows, kept and enforced by the executor itself. An
+  executor groups its resources into control groups (`motion`, `limits`);
+  each group has at most one owner, and only the owner's streams are connected
+  and only the owner's calls to the group's procedures are accepted.
+
+  Control moves in three ways: handover (with consent), take (without consent,
+  by rank) and reflex (the executor's own reaction to lasting stale input).
+  The reflex never reverses itself: every return is a request or a release.
+  The emergency stop sits above all of them and never changes ownership.
+
+  **Callers are stations, not persons.** A caller is named by the `caller`
+  RPC attachment, its own keelson identity `{entity_id}/{source_id}` (§3.8).
+  Ranks name entities or entity/sources and match chunk by chunk, so
+  `roc-gbg` covers every console at that ROC. The person at a station is the
+  `operator` key: recorded, never ranked. Persons at one station share its
+  authority; who among them holds the conn is the watch bill's business.
+
+  **The window is the executor's.** Each axis has its own `stale_after_s` and
+  `on_stale` (hold or neutral) in the executor's config, and each group with
+  axes a fallback owner, written out (`none` allowed). An executor whose
+  config lacks either does not start.
+
+  Payloads: `ControlOwnershipState`, `ControlOwnershipEvent`, `Holder`
+  (`messages/payloads/`). Interface: `control_ownership/v1`
+  (`interfaces/ControlOwnership.proto`). Executor helper:
+  `keelson.scaffolding.ControlOwnership` with `load_control_config`. Reference
+  implementation: `connectors/mavlink` (`mavlink2keelson --control-config`).
+
+roles:
+  executor:
+    description: >
+      Owns the resources. The only writer of its control state. Applies the
+      policy from its control config, which is derived from the vessel's
+      control policy and refuses to start if incomplete.
+  owner:
+    description: The current owner of a group. Its streams are connected; its gated calls are accepted.
+  requester:
+    description: A would-be owner, asking with consent.
+  taker:
+    description: A caller ranked above the current owner. Takes without consent.
+  observer:
+    description: ROC displays, the claim graph, the response stage, recorders.
+    reads: [control_ownership, control_ownership_event]
+
+keys:
+  - subject: control_ownership
+    payload: keelson.ControlOwnershipState
+    key: "{producer}/{group}"
+    shape: instance
+    storage: latest
+    rate: on every change and every snapshot period (5 s by default)
+  - subject: control_ownership_event
+    payload: keelson.ControlOwnershipEvent
+    key: "{producer}"
+    shape: instance
+    storage: history
+    rate: one per transfer, per input change of an axis, per expired request and per refused call
+
+key_notes: |
+  `{producer}` is the executor's own source_id, so two executors may both have
+  a group named `motion`. Full keys on vessel `sv-aurora`, executor `mavlink`:
+
+  ```
+  rise/@v0/sv-aurora/pubsub/control_ownership/mavlink/motion
+  rise/@v0/sv-aurora/pubsub/control_ownership_event/mavlink
+  rise/@v0/sv-aurora/@rpc/control_ownership/v1/{procedure}/mavlink
+  ```
+
+  Executor config (for `mavlink2keelson`, the `--control-config` file):
+
+  ```yaml
+  control:
+    ranks:                         # highest first; equal rank: request with consent only
+      - sv-aurora/bridge
+      - sv-aurora/response_stage
+      - [roc-gbg, roc-sth]         # every console at either ROC
+      - sv-aurora/nav
+    may_reset: [sv-aurora/bridge, roc-gbg, roc-sth]
+    request_timeout_s: 30
+    groups:
+      motion:
+        axes:
+          steering: {on_stale: neutral, stale_after_s: 0.5, slew_pct_per_s: 40}
+          throttle: {on_stale: neutral, stale_after_s: 0.5, slew_pct_per_s: 20}
+        procedures: [vehicle_control/v1/set_control_mapping, vehicle_navigation/v1/*,
+                     vehicle_mission/v1/*, vehicle_lifecycle/v1/arm, vehicle_lifecycle/v1/set_mode]
+        fallback:
+          after_s: 2.0
+          owner: sv-aurora/nav       # or none, written out
+          mapping: {steering: {subject: rudder_angle_deg_setpoint, source_id: nav}}
+      limits:
+        procedures: [vehicle_geofence/v1/*]   # no axes: no on_stale, no fallback
+  ```
+
+  Every transfer carries the new owner's mapping where it has one
+  (`ControlAxisMapping`, from `vehicle_control/v1`): the old owner's streams
+  are disconnected and the new ones connected in the same step. A mapping
+  names exact streams, never wildcards.
+
+actions:
+  request:
+    by: requester
+    rpc: control_ownership/v1
+    note: >
+      Granted at once if the group has no owner or the owner allows takeover.
+      Otherwise pending until released to, declined, cancelled or expired. One
+      request may be pending per group.
+  decline:
+    by: owner
+    rpc: control_ownership/v1
+  cancel:
+    by: requester
+    rpc: control_ownership/v1
+  release:
+    by: owner
+    rpc: control_ownership/v1
+    note: >
+      With `to` = the pending requester, a handover: its mapping is connected
+      in the same step. Without, the group passes to the fallback owner with
+      the fallback mapping, or to nobody.
+  allow_takeover:
+    by: owner
+    rpc: control_ownership/v1
+  take:
+    by: taker
+    rpc: control_ownership/v1
+    note: >
+      Refused with PERMISSION_DENIED unless the caller ranks above the owner.
+      `to` may name another ranked caller; to the fallback owner without a
+      mapping, the fallback mapping is connected. The displaced owner sees the
+      TAKEOVER event.
+  act:
+    by: owner
+    rpc: {class: gated}
+    note: >
+      Any procedure listed under the group. Refused from anyone else, and
+      without a `caller` attachment, with PERMISSION_DENIED and a REFUSED
+      event.
+  go_stale:
+    by: executor
+    clock: no sample on a connected axis for its stale_after_s
+    note: >
+      That axis applies on_stale (hold repeats the last value, neutral drives
+      to neutral within the slew limit). Event STALE. The owner does not
+      change.
+  go_live:
+    by: executor
+    clock: a sample arrives again on a stale axis before fallback.after_s
+    note: The axis follows its stream again. Event LIVE. Same owner.
+  reflex:
+    by: executor
+    clock: a connected axis silent for fallback.after_s
+    note: >
+      The group passes to the fallback owner and its mapping, or to nobody.
+      The old owner's streams are disconnected; their return changes nothing.
+  expire:
+    by: executor
+    clock: a pending request reaches its timeout
+    note: Event EXPIRED. Any transfer also ends a pending request.
+  grant:
+    by: executor
+    publish: control_ownership
+    sets: {owner: the new owner}
+    note: >
+      The owner is set and its mapping connected, the old streams gone in the
+      same step. After a granted request, a release to the pending requester
+      or to the fallback owner, a take, or the reflex to a fallback owner.
+      Event HANDOVER, RELEASE, TAKEOVER or REFLEX.
+  clear:
+    by: executor
+    publish: control_ownership
+    note: >
+      The owner is unset and every stream of the group disconnected. After a
+      release or the reflex, where the fallback owner is none.
+  mark_stale:
+    by: executor
+    publish: control_ownership
+    note: An axis shows INPUT_STALE. Event STALE.
+  mark_live:
+    by: executor
+    publish: control_ownership
+    sets: {owner: the same owner}
+    note: The axis shows INPUT_LIVE again. Event LIVE.
+  snapshot:
+    by: executor
+    publish: control_ownership
+    note: The unchanged state of every group, every snapshot period.
+
+lifecycle:
+  - subject: control_ownership
+    payload: keelson.ControlOwnershipState
+    states:
+      - {name: unowned, field: owner, present: false}
+      - {name: owned, field: owner, present: true}
+      - name: stale
+        derived: Owned, and at least one axis has input INPUT_STALE. The reflex is armed.
+      - name: unknown
+        derived: No snapshot within three snapshot periods.
+    transitions:
+      - {from: unowned, to: owned, action: grant, note: "A request or a take."}
+      - {from: owned, to: owned, action: grant, note: "A handover, a take, a request the owner allowed, or a release to the fallback owner."}
+      - {from: owned, to: unowned, action: clear, note: "A release; fallback owner none."}
+      - {from: owned, to: stale, action: go_stale, note: "Published by mark_stale."}
+      - {from: stale, to: owned, action: mark_live, note: "Same owner."}
+      - {from: stale, to: owned, action: grant, note: "The reflex to the fallback owner, a take or a release."}
+      - {from: stale, to: unowned, action: clear, note: "The reflex or a release; fallback owner none."}
+
+flows:
+  hand_over_control:
+    description: ROC console 1 hands motion to console 2, after the watch bill commit.
+    steps:
+      - {action: request, role: requester, note: "roc-gbg/console/2 (operator bo), motion, mapping: its joystick. Pending."}
+      - {action: release, role: owner, note: "roc-gbg/console/1, to: roc-gbg/console/2."}
+      - {action: grant, role: executor, note: "Old streams disconnected, new connected, output ramps. Event HANDOVER."}
+  link_drops_briefly:
+    description: The owner's joystick stream pauses for 0.8 s.
+    steps:
+      - {action: go_stale, note: "t+0.5 s: steering and throttle go neutral, within slew."}
+      - {action: mark_stale, role: executor}
+      - {action: go_live, note: "t+0.8 s: samples return."}
+      - {action: mark_live, role: executor, note: "Same owner."}
+  link_lost:
+    description: The owner goes silent and stays silent.
+    steps:
+      - {action: go_stale, note: "t+0.5 s: neutral."}
+      - {action: reflex, note: "t+2.0 s."}
+      - {action: grant, role: executor, note: "sv-aurora/nav owns motion with its mapping. Event REFLEX."}
+      - {action: request, role: requester, note: "Later: the ROC is back and must ask."}
+  taken_by_rank:
+    description: The bridge takes motion from a ROC without consent.
+    steps:
+      - {action: take, role: taker, note: "sv-aurora/bridge ranks above roc-gbg."}
+      - {action: grant, role: executor, note: "Event TAKEOVER."}
+
+invariants:
+  - The executor is the only writer of its control state.
+  - A group has at most one owner, and a group never spans executors.
+  - Only the owner's streams are connected and only the owner's gated calls are accepted.
+  - A take succeeds only from a higher rank. Equal ranks hand over with consent.
+  - The reflex never reverses itself. Every return is a request or a release.
+  - A transfer disconnects the old owner's streams and connects the new owner's in the same step.
+  - Every axis has an explicit on_stale, and every group with axes an explicit fallback. An executor whose config lacks either does not start.
+  - Anyone may send an emergency stop. It changes no ownership, and no transfer clears a stop.
+  - Accepted orders survive a transfer unless their interface says otherwise.
+
+not_solved: |
+  **Identity.** Ranks match a `caller` claim; authentication is #383.
+
+  **Ranks are per station.** Persons at stations of equal rank hand over by
+  request and release, and the watch bill; ranking by role needs authenticated
+  persons (#383).
+
+  **Priority** (a local override that takes control when an onboard wheel is
+  deflected) is deferred until a vessel has an onboard control on the bus.
+
+  **Frozen streams.** A publisher that keeps sending the same value looks live.
+
+  **A delayed command** from an owner's earlier period, arriving after the same
+  owner regains control, is accepted.
+
+  **Deriving the config.** Each executor's control config is written by hand
+  until a tool derives it from the vessel control policy and checks every name
+  against the liveliness tokens.

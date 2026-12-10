@@ -19,6 +19,12 @@ These utilities are designed for any Keelson application type:
 
 from .cli import add_common_arguments, create_zenoh_config
 from .configurable import make_configurable
+from .control_ownership import (
+    ControlConfig,
+    ControlConfigError,
+    ControlOwnership,
+    load_control_config,
+)
 from .emergency_stop import EmergencyStopLatch, LatchMismatch
 from .exceptions import suppress_exception
 from .liveliness import (
@@ -57,6 +63,10 @@ __all__ = [
     "declare_liveliness",
     "EmergencyStopLatch",
     "LatchMismatch",
+    "ControlConfig",
+    "ControlConfigError",
+    "ControlOwnership",
+    "load_control_config",
     "decode_rpc_attachment",
     "declare_liveliness_token",
     "declare_publisher",

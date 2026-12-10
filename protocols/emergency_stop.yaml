@@ -49,8 +49,10 @@ roles:
       state.
   resetter:
     description: >
-      Whoever clears a stop. Ungated for now; a `may_reset` list comes with
-      control ownership (#485).
+      Whoever clears a stop. An executor with a control config accepts RESET
+      only from callers on its `may_reset` list (`caller` attachment, §3.8),
+      and refuses others with `ErrorResponse` PERMISSION_DENIED. Without one it
+      accepts any caller.
   observer:
     description: A display, the claim graph, a recorder. Reads every executor's state.
     reads: [emergency_stop_state]
@@ -167,8 +169,8 @@ not_solved: |
   **The latch is not kept across an executor restart.** Deferred until seen in
   testing.
 
-  **Who may reset.** Ungated until control ownership (#485) gives executors a
-  `may_reset` list, matched against the `caller` attachment (#486).
+  **Who may reset** is a claim: `may_reset` matches the `caller` attachment,
+  which nothing authenticates (#383).
 
   **Authentication** of callers (#383).
 
