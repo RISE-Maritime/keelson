@@ -686,7 +686,8 @@ socket; RPC handlers cannot stall telemetry.
   except `get_param`, `list_params`, `download_mission`,
   `get_control_mapping` and the legacy `emergency_stop` is refused with
   `ErrorResponse` `INVALID_STATE`. `reset` must name the latched
-  `request_id`; mappings are not restored. The state is published on
+  `request_id`; control mappings are not restored. Injection mappings from
+  `--injection-config` are deployment config: a stop leaves them in place. The state is published on
   `emergency_stop_state/{source_id}` on every change and every 5 s. A stopper
   calls `stop` on `.../@rpc/emergency_stop/v1/stop/**` with
   `QueryTarget.ALL` to reach every executor at once, and waits at least 5 s

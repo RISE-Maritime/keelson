@@ -20,13 +20,16 @@ purpose: |
   should have answered.
 
   **A latch, not an order.** A STOP latches the executor: it cuts its outputs
-  (propulsion off, every stream connection removed) and refuses every act until
+  (propulsion off, every connection made by an act removed) and refuses every act until
   a RESET that names the latched STOP. The vessel is stopped if any executor
   reports LATCHED; there is no vessel-wide stop state and nobody computes one
   on the bus.
 
   **A stop never changes who controls what.** After a RESET the owner is still
   the owner and must reconnect its streams; nothing resumes by itself.
+  Connections made by deployment config stay in force through a stop, but the
+  output gate keeps anything they carry from reaching the cut outputs; after a
+  RESET they act again.
 
   Payload: `EmergencyStopState` (`messages/payloads/EmergencyStopState.proto`).
   Interface: `emergency_stop/v1` (`interfaces/EmergencyStop.proto`). Executor
@@ -46,8 +49,8 @@ roles:
       state.
   resetter:
     description: >
-      Whoever clears a stop. Ungated for now; a `may_reset` list comes with the
-      caller attachment (#486).
+      Whoever clears a stop. Ungated for now; a `may_reset` list comes with
+      control ownership (#485).
   observer:
     description: A display, the claim graph, a recorder. Reads every executor's state.
     reads: [emergency_stop_state]
@@ -104,7 +107,9 @@ actions:
     by: executor
     publish: emergency_stop_state
     sets: {state: STATE_CLEAR}
-    note: Connections are not restored. The owner reconnects.
+    note: >
+      Connections made by an act are not restored; the owner reconnects.
+      Connections made by config were never removed and act again.
   snapshot:
     by: executor
     publish: emergency_stop_state
@@ -162,8 +167,8 @@ not_solved: |
   **The latch is not kept across an executor restart.** Deferred until seen in
   testing.
 
-  **Who may reset.** Ungated until the caller attachment (#486) gives
-  executors a `may_reset` list.
+  **Who may reset.** Ungated until control ownership (#485) gives executors a
+  `may_reset` list, matched against the `caller` attachment (#486).
 
   **Authentication** of callers (#383).
 
