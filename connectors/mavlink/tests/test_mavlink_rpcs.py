@@ -79,6 +79,13 @@ def _args(target_system=1, vehicle_type=None):
     return args
 
 
+@pytest.fixture(autouse=True)
+def _fast_cut_ack(monkeypatch):
+    # The emergency stop cut waits for an ACK per attempt; mocks never ACK.
+    monkeypatch.setattr(mavlink2keelson, "_CUT_ACK_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(mavlink2keelson, "_HOLD_ACK_TIMEOUT_S", 0.01)
+
+
 def _make_op(request_msg, procedure: str):
     """Build an RpcOp wrapping a serialized request + a mock query."""
     query = MagicMock()
@@ -473,17 +480,46 @@ class TestSetCruiseSpeed:
 # ---------------------------------------------------------------------------
 
 
-class _Heartbeat:
-    """A HeartbeatState stand-in with the mode and armed flag set directly."""
+_VEHICLE = (1, mavlink_dialect.MAV_COMP_ID_AUTOPILOT1)
 
-    def __init__(self, mode="GUIDED", armed=True):
-        self.mode = mode
-        self.armed = armed
+
+@pytest.fixture(autouse=True)
+def _no_known_vehicles(monkeypatch):
+    for name in ("_AUTOPILOT", "_MODE", "_ARMED"):
+        monkeypatch.setattr(mavlink2keelson, f"{name}_BY_COMPONENT", {})
+
+
+def _heartbeat(
+    mode="GUIDED",
+    armed=True,
+    system=1,
+    autopilot=mavlink_dialect.MAV_AUTOPILOT_ARDUPILOTMEGA,
+):
+    """A Rover HEARTBEAT, recorded as the dispatch hook would."""
+    msg = mavlink_dialect.MAVLink_heartbeat_message(
+        mavlink_dialect.MAV_TYPE_SURFACE_BOAT,
+        autopilot,
+        mavlink_dialect.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED
+        | (mavlink_dialect.MAV_MODE_FLAG_SAFETY_ARMED if armed else 0),
+        {"MANUAL": 0, "HOLD": 4, "GUIDED": 15}[mode],
+        mavlink_dialect.MAV_STATE_ACTIVE,
+        3,
+    )
+    msg._header = mavlink_dialect.MAVLink_header(
+        msg.id, srcSystem=system, srcComponent=_VEHICLE[1]
+    )
+    list(mavlink2keelson.map_heartbeat(msg, 1))
+    return msg
 
 
 def _steering_args(mode="GUIDED", armed=True, cruise=None, wp_speed=2.0):
-    args = _args()
-    args._heartbeat = _Heartbeat(mode, armed)
+    args = _args(vehicle_type=mavlink_dialect.MAV_TYPE_SURFACE_BOAT)
+    if mode is not None:
+        _heartbeat(mode, armed)
+    else:
+        mavlink2keelson._AUTOPILOT_BY_COMPONENT[_VEHICLE] = (
+            mavlink_dialect.MAV_AUTOPILOT_ARDUPILOTMEGA
+        )
     if cruise is not None:
         args._cruise_speed_mps = cruise
     # Cached so the handler never has to ask the mock for PARAM_VALUE.
@@ -492,9 +528,9 @@ def _steering_args(mode="GUIDED", armed=True, cruise=None, wp_speed=2.0):
 
 
 def _hold(mav, args):
-    # An interval long enough that the worker thread never ticks during a
-    # test; resends are driven explicitly with tick().
-    hold = mavlink2keelson.SteeringHold(mav, args, args._heartbeat, interval_s=3600)
+    # An interval long enough that the worker thread never re-sends during a
+    # test; resends are driven explicitly with _send().
+    hold = mavlink2keelson.SteeringHold(mav, args, interval_s=3600)
     args._steering_hold = hold
     return hold
 
@@ -588,6 +624,39 @@ class TestSetSteeringOrder:
         resp = _steer_reply(op)
         assert resp.result == CommandResult.COMMAND_RESULT_UNSUPPORTED
         assert says in resp.detail
+        assert not mav.mav.set_attitude_target_send.called
+
+    @pytest.mark.parametrize(
+        "vehicle_type",
+        [
+            mavlink_dialect.MAV_TYPE_QUADROTOR,
+            mavlink_dialect.MAV_TYPE_SUBMARINE,
+            None,
+        ],
+    )
+    def test_other_vehicles_are_refused(self, vehicle_type):
+        """ArduPilot Copter reads thrust as a climb rate: it would climb at
+        full speed."""
+        mav, args = _mock_mav(), _steering_args()
+        args._vehicle_type = vehicle_type
+        resp = _steer_reply(_steer(mav, args, SteeringOrder(heading_deg=90.0)))
+        assert resp.result == CommandResult.COMMAND_RESULT_UNSUPPORTED
+        assert not mav.mav.set_attitude_target_send.called
+
+    def test_a_rover_on_another_autopilot_is_refused(self):
+        mav, args = _mock_mav(), _steering_args()
+        mavlink2keelson._AUTOPILOT_BY_COMPONENT[_VEHICLE] = (
+            mavlink_dialect.MAV_AUTOPILOT_PX4
+        )
+        resp = _steer_reply(_steer(mav, args, SteeringOrder(heading_deg=90.0)))
+        assert resp.result == CommandResult.COMMAND_RESULT_UNSUPPORTED
+        assert not mav.mav.set_attitude_target_send.called
+
+    def test_disarmed_it_is_refused(self):
+        mav, args = _mock_mav(), _steering_args(armed=False)
+        resp = _steer_reply(_steer(mav, args, SteeringOrder(heading_deg=90.0)))
+        assert resp.result == CommandResult.COMMAND_RESULT_TEMPORARILY_REJECTED
+        assert "arm" in resp.detail
         assert not mav.mav.set_attitude_target_send.called
 
     @pytest.mark.parametrize("mode", ["MANUAL", "HOLD", None])
@@ -684,42 +753,95 @@ class TestSteeringHoldEnds:
         assert not hold.active
         hold.close()
 
-    def test_emergency_stop_ends_it(self):
+    def _latch(self, mav, args):
+        latch = mavlink2keelson.EmergencyStopLatch(
+            MagicMock(),
+            base_path="r",
+            entity_id="e",
+            source_id="mav/0",
+            cut=mavlink2keelson._make_estop_cut(mav, args, 0, MagicMock()),
+        )
+        args._estop = latch
+        return latch
+
+    def test_emergency_stop_ends_it_before_the_cut(self, monkeypatch):
         mav, args, hold = self._holding()
+        seen = []
+        monkeypatch.setattr(
+            mavlink2keelson, "_cut_outputs", lambda *a: seen.append(hold.active)
+        )
+        self._latch(mav, args).trigger("s-1")
+        assert seen == [False]
+        hold.close()
+
+    def test_the_legacy_emergency_stop_ends_it(self):
+        mav, args, hold = self._holding()
+        self._latch(mav, args)
         op = _make_op(EmergencyStopRequest(), "emergency_stop")
         mavlink2keelson._handle_emergency_stop(mav, args, op, 0)
         assert not hold.active
         hold.close()
 
+    def test_a_stop_during_the_call_leaves_no_hold(self, monkeypatch):
+        """Latched after the guard, its cut already done: the order must not
+        be standing when the stop is reset."""
+        mav, args = _mock_mav(), _steering_args()
+        hold = _hold(mav, args)
+        latch = self._latch(mav, args)
+
+        def slow_param_read(*_):
+            latch.trigger("s-1")
+            return 1.0, "at WP_SPEED"
+
+        monkeypatch.setattr(mavlink2keelson, "_steering_thrust", slow_param_read)
+        op = _steer(mav, args, SteeringOrder(heading_deg=45.0))
+        assert "latched" in _decoded_err(op.query)
+        assert not op.query.reply.called
+        assert not hold.active
+        hold.close()
+
+    @pytest.mark.parametrize("mode, armed", [("MANUAL", True), ("GUIDED", False)])
+    def test_the_heartbeat_ends_it_for_good(self, mode, armed):
+        """A brief visit to another mode between two re-sends counts."""
+        mav, args, hold = self._holding()
+        hold.hook(mav, _heartbeat(mode, armed))
+        assert not hold.active
+        hold.hook(mav, _heartbeat("GUIDED", True))
+        assert not hold.active
+        hold.close()
+
+    def test_other_heartbeats_leave_it_alone(self):
+        mav, args, hold = self._holding()
+        hold.hook(mav, _heartbeat("GUIDED", True))
+        hold.hook(mav, _heartbeat("MANUAL", False, system=2))
+        assert hold.active
+        hold.close()
+
+    def test_nothing_is_sent_after_it_ends(self):
+        mav, args, hold = self._holding()
+        hold.stop("test")
+        hold._send()
+        assert mav.mav.set_attitude_target_send.call_count == 1
+        hold.close()
+
 
 class TestSteeringHoldWorker:
-    def test_a_tick_resends_the_target(self):
+    def test_the_target_is_resent(self):
         """Rover drops a heading target after 3 s without a new one."""
         mav, args = _mock_mav(), _steering_args()
         hold = _hold(mav, args)
         hold.start(30.0, 0.5, 0)
-        hold.tick()
-        hold.tick()
+        hold._send()
+        hold._send()
         assert mav.mav.set_attitude_target_send.call_count == 3
         hold.close()
 
     def test_the_default_interval_beats_rovers_timeout(self):
         assert mavlink2keelson.STEERING_RESEND_S <= 1.5
 
-    @pytest.mark.parametrize("mode, armed", [("MANUAL", True), ("GUIDED", False)])
-    def test_it_ends_itself_when_the_vehicle_left_the_hold(self, mode, armed):
-        mav, args = _mock_mav(), _steering_args()
-        hold = _hold(mav, args)
-        hold.start(30.0, 0.5, 0)
-        args._heartbeat.mode, args._heartbeat.armed = mode, armed
-        hold.tick()
-        assert not hold.active
-        assert mav.mav.set_attitude_target_send.call_count == 1
-        hold.close()
-
     def test_the_worker_thread_resends_on_its_own_and_stops_on_close(self):
         mav, args = _mock_mav(), _steering_args()
-        hold = mavlink2keelson.SteeringHold(mav, args, args._heartbeat, interval_s=0.02)
+        hold = mavlink2keelson.SteeringHold(mav, args, interval_s=0.02)
         hold.start(30.0, 0.5, 0)
         deadline = time.monotonic() + 2.0
         while mav.mav.set_attitude_target_send.call_count < 3:
@@ -870,6 +992,188 @@ class TestEmergencyStop:
         resp = EmergencyStopResponse()
         resp.ParseFromString(op.query.reply.call_args.args[1])
         assert "force-disarm" in resp.detail
+
+
+class TestEmergencyStopLatch:
+    """emergency_stop/v1 latch wiring: acts guarded, reads served, the legacy
+    RPC feeding the same latch and the cut dropping every axis connection."""
+
+    def _latch(self, mav, args, control_axis_state):
+        latch = mavlink2keelson.EmergencyStopLatch(
+            MagicMock(),
+            base_path="r",
+            entity_id="e",
+            source_id="mav/0",
+            cut=mavlink2keelson._make_estop_cut(mav, args, 0, control_axis_state),
+        )
+        args._estop = latch
+        return latch
+
+    def test_acts_refused_and_reads_served_while_latched(self):
+        mav = _mock_mav()
+        args = _args()
+        latch = self._latch(mav, args, MagicMock())
+        handlers = mavlink2keelson._build_rpc_handlers(
+            {"arm": MagicMock(), "get_param": MagicMock()}, mav, args, 0, latch
+        )
+        latch.trigger("s-1")
+
+        act = _make_op(EmergencyStopRequest(), "arm")
+        handlers["arm"](act)
+        act.query.reply_err.assert_called_once()
+        err = ErrorResponse()
+        err.ParseFromString(act.query.reply_err.call_args.args[0])
+        assert err.code == ErrorResponse.Code.INVALID_STATE
+
+        read = _make_op(EmergencyStopRequest(), "get_param")
+        handlers["get_param"](read)
+        read.query.reply_err.assert_not_called()
+
+    def test_legacy_rpc_latches_and_drops_axis_connections(self):
+        mav = _mock_mav()
+        args = _args(vehicle_type=mavlink_dialect.MAV_TYPE_SURFACE_BOAT)
+        axes = MagicMock()
+        latch = self._latch(mav, args, axes)
+
+        op = _make_op(EmergencyStopRequest(), "emergency_stop")
+        mavlink2keelson._handle_emergency_stop(mav, args, op, 0)
+
+        assert latch.latched
+        axes.set_mapping.assert_called_once()
+        assert len(axes.set_mapping.call_args.args[0].axes) == 0
+        call = mav.mav.command_long_send.call_args.args
+        assert call[2] == mavlink_dialect.MAV_CMD_COMPONENT_ARM_DISARM
+        resp = EmergencyStopResponse()
+        resp.ParseFromString(op.query.reply.call_args.args[1])
+        assert "force-disarm" in resp.detail
+
+    @pytest.mark.parametrize(
+        "interface,procedure",
+        [
+            (interface, procedure)
+            for interface, handlers in mavlink2keelson._RPC_HANDLERS_BY_INTERFACE.items()
+            for procedure in handlers
+            if procedure not in mavlink2keelson._SERVED_WHILE_LATCHED
+        ],
+    )
+    def test_every_act_in_the_handler_table_is_refused_while_latched(
+        self, interface, procedure
+    ):
+        # Pins the real table, so a procedure added later is guarded too.
+        mav = _mock_mav()
+        args = _args()
+        latch = self._latch(mav, args, MagicMock())
+        handlers = mavlink2keelson._build_rpc_handlers(
+            mavlink2keelson._RPC_HANDLERS_BY_INTERFACE[interface], mav, args, 0, latch
+        )
+        latch.trigger("s-1")
+        mav.mav.reset_mock()
+
+        op = _make_op(EmergencyStopRequest(), procedure)
+        handlers[procedure](op)
+
+        err = ErrorResponse()
+        err.ParseFromString(op.query.reply_err.call_args.args[0])
+        assert err.code == ErrorResponse.Code.INVALID_STATE
+        assert not mav.mav.method_calls  # nothing sent to the autopilot
+
+    def test_unaccepted_cut_is_retried_and_logged(self, caplog):
+        mav = _mock_mav()  # never ACKs
+        args = _args(vehicle_type=mavlink_dialect.MAV_TYPE_SURFACE_BOAT)
+        latch = self._latch(mav, args, MagicMock())
+
+        with caplog.at_level("ERROR"):
+            latch.trigger("s-1")
+
+        assert latch.latched
+        assert mav.mav.command_long_send.call_count == mavlink2keelson._CUT_ATTEMPTS
+        assert any("NOT accepted" in r.message for r in caplog.records)
+
+    @staticmethod
+    def _commands(mav):
+        return [c.args[2] for c in mav.mav.command_long_send.call_args_list]
+
+    def test_stop_cuts_first_and_then_holds(self, caplog):
+        mav = _mock_mav()  # never ACKs: the cut fails, HOLD is still sent
+        mav.mode_mapping.return_value = {"MANUAL": 0, "HOLD": 4, "AUTO": 10}
+        args = _args(vehicle_type=mavlink_dialect.MAV_TYPE_SURFACE_BOAT)
+        latch = self._latch(mav, args, MagicMock())
+
+        with caplog.at_level("ERROR"):
+            latch.trigger("s-1")
+
+        disarm = mavlink_dialect.MAV_CMD_COMPONENT_ARM_DISARM
+        set_mode = mavlink_dialect.MAV_CMD_DO_SET_MODE
+        assert self._commands(mav) == (
+            [disarm] * mavlink2keelson._CUT_ATTEMPTS
+            + [set_mode] * mavlink2keelson._HOLD_ATTEMPTS
+        )
+        assert mav.mav.command_long_send.call_args.args[5] == pytest.approx(4.0)
+        assert any("HOLD mode NOT confirmed" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.parametrize("mapping", [None, {"MISSION": (29, 4, 4)}, "raises"])
+    def test_hold_unavailable_never_fails_the_stop(self, mapping, caplog):
+        mav = _mock_mav()
+        if mapping == "raises":
+            mav.mode_mapping.side_effect = RuntimeError("no heartbeat")
+        else:
+            mav.mode_mapping.return_value = mapping
+        args = _args(vehicle_type=mavlink_dialect.MAV_TYPE_GROUND_ROVER)
+        with caplog.at_level("ERROR"):
+            mavlink2keelson._hold_after_cut(mav, args, 0)
+        mav.mav.command_long_send.assert_not_called()
+        assert any("HOLD mode NOT confirmed" in r.getMessage() for r in caplog.records)
+
+    def test_hold_is_rover_and_boat_only(self):
+        mav = _mock_mav()
+        mav.mode_mapping.return_value = {"HOLD": 4}
+        args = _args(vehicle_type=mavlink_dialect.MAV_TYPE_QUADROTOR)
+        mavlink2keelson._hold_after_cut(mav, args, 0)
+        mav.mav.command_long_send.assert_not_called()
+
+    def test_mapping_installed_past_the_guard_is_dropped_when_latched(
+        self, monkeypatch
+    ):
+        # set_control_mapping passed the guard, then a STOP latched while it
+        # read SYSID_MYGCS: the mapping it installs must not survive.
+        monkeypatch.setattr(
+            mavlink2keelson, "_read_params", lambda *a, **kw: {"SYSID_MYGCS": 255.0}
+        )
+        mav = _mock_mav()
+        axes = MagicMock()
+        args = argparse.Namespace(
+            _control_axis_state=axes,
+            mavlink_url="udpin:0.0.0.0:14550",
+            target_system=1,
+            source_system=255,
+            _vehicle_type=None,
+        )
+        latch = self._latch(mav, args, axes)
+        latch.trigger("s-1")
+        axes.reset_mock()
+
+        req = ControlAxisMapping(
+            axes={"steering": ControlAxis(subject="joystick_x_pct", source_id="js")}
+        )
+        op = _make_op(req, "set_control_mapping")
+        mavlink2keelson._handle_set_control_mapping(mav, args, op, 0)
+
+        assert len(axes.set_mapping.call_args.args[0].axes) == 0
+        err = ErrorResponse()
+        err.ParseFromString(op.query.reply_err.call_args.args[0])
+        assert err.code == ErrorResponse.Code.INVALID_STATE
+
+    def test_legacy_rpc_while_latched_keeps_the_latched_request_id(self):
+        mav = _mock_mav()
+        args = _args(vehicle_type=mavlink_dialect.MAV_TYPE_SURFACE_BOAT)
+        latch = self._latch(mav, args, MagicMock())
+        latch.trigger("s-1")
+
+        op = _make_op(EmergencyStopRequest(), "emergency_stop")
+        mavlink2keelson._handle_emergency_stop(mav, args, op, 0)
+
+        assert latch.state().request_id == "s-1"
+        op.query.reply.assert_called_once()
 
 
 class TestSaveParams:
@@ -1044,6 +1348,21 @@ class TestControlAxisState:
         mav = _mock_mav()
         state = mavlink2keelson.ControlAxisState(session, args, mav)
         return state, session, mav
+
+    def test_nothing_emitted_while_blocked(self):
+        # The emergency stop gate: a mapping that is installed anyway
+        # (raced a STOP) drives nothing while the latch is set.
+        state, session, mav = self._make_state()
+        state.blocked = lambda: True
+        state.set_mapping(
+            ControlAxisMapping(
+                axes={"steering": ControlAxis(subject="joystick_x_pct", source_id="js")}
+            )
+        )
+        callback = session.declare_subscriber.call_args.args[1]
+        callback(_mock_sample(100.0))
+        callback(_mock_sample(100.0))
+        assert mav.mav.rc_channels_override_send.call_count == 0
 
     def test_starts_with_no_subscribers(self):
         state, session, _ = self._make_state()
@@ -2048,3 +2367,389 @@ class TestMissionCacheUpdates:
         cached = mavlink2keelson._CACHED_MISSION
         assert cached is not None
         assert len(cached.items) == 3
+
+
+# ---------------------------------------------------------------------------
+# Control ownership (--control-config)
+# ---------------------------------------------------------------------------
+
+from types import MappingProxyType  # noqa: E402
+
+import keelson as _keelson  # noqa: E402
+from keelson.interfaces.ControlOwnership_pb2 import (  # noqa: E402
+    ReleaseControl,
+    RequestControl,
+)
+from keelson.interfaces.VehicleControl_pb2 import (  # noqa: E402
+    ControlAxis as _ControlAxis,
+    ControlAxisMapping as _ControlAxisMapping,
+)
+from keelson.scaffolding import (  # noqa: E402
+    ControlConfigError,
+    ControlOwnership,
+    load_control_config,
+)
+
+_ROC1 = "roc-gbg/console/1"
+_ROC2 = "roc-gbg/console/2"
+
+_CONTROL = {
+    "ranks": ["motorboat-01/bridge", "roc-gbg", "motorboat-01/nav"],
+    "may_reset": ["motorboat-01/bridge"],
+    "groups": {
+        "motion": {
+            "axes": {
+                "steering": {
+                    "on_stale": "neutral",
+                    "stale_after_s": 0.5,
+                    "slew_pct_per_s": 100,
+                },
+                "throttle": {"on_stale": "hold", "stale_after_s": 0.5},
+            },
+            "procedures": [
+                "vehicle_control/v1/set_control_mapping",
+                "vehicle_navigation/v1/*",
+                "vehicle_mission/v1/*",
+                "vehicle_lifecycle/v1/arm",
+                "vehicle_lifecycle/v1/set_mode",
+            ],
+            "fallback": {"after_s": 2.0, "owner": "none"},
+        },
+        "limits": {"procedures": ["vehicle_geofence/v1/*"]},
+    },
+}
+
+
+def _with_caller(op, caller):
+    return op._replace(
+        attachment=MappingProxyType({_keelson.ATTACHMENT_CALLER: caller})
+    )
+
+
+def _axis_mapping(**axes):
+    m = _ControlAxisMapping()
+    for name, source_id in axes.items():
+        m.axes[name].CopyFrom(
+            _ControlAxis(subject="joystick_x_pct", source_id=source_id)
+        )
+    return m
+
+
+class TestControlOwnership:
+    @pytest.fixture
+    def rig(self):
+        session = MagicMock()
+        session.declare_subscriber = MagicMock(side_effect=lambda key, cb: MagicMock())
+        mav = _mock_mav()
+        args = argparse.Namespace(
+            realm="rise",
+            entity_id="motorboat-01",
+            source_id="mav/0",
+            steering_channel=1,
+            throttle_channel=3,
+            target_system=1,
+            target_component=0,
+            mavlink_url="udp:x",
+        )
+        args._vehicle_type = None
+        state = mavlink2keelson.ControlAxisState(session, args, mav)
+        ownership = ControlOwnership(
+            MagicMock(),
+            base_path="rise",
+            entity_id="motorboat-01",
+            source_id="mav/0",
+            config=load_control_config(_CONTROL),
+            connect=lambda group, mapping: state.set_mapping(
+                mapping if mapping is not None else _ControlAxisMapping()
+            ),
+        )
+        ownership._publishers = {"motion": MagicMock(), "limits": MagicMock()}
+        ownership._event_publisher = MagicMock()
+        state.ownership = ownership
+        args._control_axis_state = state
+        args._ownership = ownership
+        return session, mav, args, state, ownership
+
+    def _take(self, ownership, caller, mapping=None):
+        op = _with_caller(
+            _make_op(
+                RequestControl(request_id=caller, group="motion", mapping=mapping),
+                "request",
+            ),
+            caller,
+        )
+        ownership._handle_request(op)
+        assert not op.query.reply_err.called, op.query.reply_err.call_args
+
+    def _sent(self, mav):
+        return list(mav.mav.rc_channels_override_send.call_args.args[2:])
+
+    @pytest.mark.parametrize(
+        "change, message",
+        [
+            (
+                lambda c: c["groups"]["motion"]["axes"].update(
+                    rudder={"on_stale": "hold", "stale_after_s": 0.5}
+                ),
+                "not driven",
+            ),
+            (
+                lambda c: c["groups"]["motion"].update(
+                    procedures=["vehicle_mission/v1/*"]
+                ),
+                "set_control_mapping",
+            ),
+            (
+                lambda c: c["groups"]["limits"].update(
+                    axes={"throttle": c["groups"]["motion"]["axes"].pop("throttle")},
+                    fallback={"after_s": 1.0, "owner": "none"},
+                ),
+                "one group",
+            ),
+        ],
+    )
+    def test_config_the_connector_cannot_honour_is_refused(self, change, message):
+        import copy
+
+        cfg = copy.deepcopy(_CONTROL)
+        change(cfg)
+        with pytest.raises(ControlConfigError, match=message):
+            mavlink2keelson._check_control_config(load_control_config(cfg))
+
+    @pytest.mark.parametrize(
+        "interface, proc",
+        [
+            (iface, proc)
+            for iface, handlers in mavlink2keelson._RPC_HANDLERS_BY_INTERFACE.items()
+            for proc in handlers
+            if load_control_config(_CONTROL).group_for(f"{iface}/v1/{proc}")
+        ],
+    )
+    def test_every_procedure_in_a_group_is_refused_to_a_non_owner(
+        self, rig, interface, proc
+    ):
+        session, mav, args, state, ownership = rig
+        self._take(ownership, _ROC1)
+        handlers = mavlink2keelson._RPC_HANDLERS_BY_INTERFACE[interface]
+        built = mavlink2keelson._build_rpc_handlers(
+            handlers, mav, args, 0, None, ownership, interface
+        )
+        op = _with_caller(_make_op(_axis_mapping(), proc), _ROC2)
+        built[proc](op)
+        err = ErrorResponse()
+        err.ParseFromString(op.query.reply_err.call_args.args[0])
+        assert err.code == ErrorResponse.Code.PERMISSION_DENIED
+        mav.mav.command_long_send.assert_not_called()
+
+    def test_ungated_procedures_pass(self, rig):
+        session, mav, args, state, ownership = rig
+        handlers = mavlink2keelson._RPC_HANDLERS_BY_INTERFACE["vehicle_control"]
+        built = mavlink2keelson._build_rpc_handlers(
+            handlers, mav, args, 0, None, ownership, "vehicle_control"
+        )
+        op = _with_caller(_make_op(_ControlAxisMapping(), "get_control_mapping"), _ROC2)
+        built["get_control_mapping"](op)
+        assert op.query.reply.called
+
+    def test_owner_sets_the_mapping_through_the_ownership(self, rig, monkeypatch):
+        session, mav, args, state, ownership = rig
+        monkeypatch.setattr(
+            mavlink2keelson, "_confirmed_sysid_mygcs_mismatch", lambda *a: None
+        )
+        self._take(ownership, _ROC1)
+        op = _with_caller(
+            _make_op(_axis_mapping(steering="joystick/1"), "set_control_mapping"),
+            _ROC1,
+        )
+        mavlink2keelson._handle_set_control_mapping(mav, args, op, 0)
+        assert op.query.reply.called
+        assert (
+            ownership.state("motion")
+            .axes[0]
+            .source_key.endswith("joystick_x_pct/joystick/1")
+        )
+
+    def test_wildcard_streams_are_refused(self, rig, monkeypatch):
+        session, mav, args, state, ownership = rig
+        monkeypatch.setattr(
+            mavlink2keelson, "_confirmed_sysid_mygcs_mismatch", lambda *a: None
+        )
+        self._take(ownership, _ROC1)
+        for source_id in ("", "**", "joystick/*"):
+            op = _with_caller(
+                _make_op(_axis_mapping(steering=source_id), "set_control_mapping"),
+                _ROC1,
+            )
+            mavlink2keelson._handle_set_control_mapping(mav, args, op, 0)
+            err = ErrorResponse()
+            err.ParseFromString(op.query.reply_err.call_args.args[0])
+            assert err.code == ErrorResponse.Code.INVALID_ARGUMENT
+
+    def test_handover_swaps_the_subscribers_in_one_step(self, rig):
+        session, mav, args, state, ownership = rig
+        self._take(ownership, _ROC1, _axis_mapping(steering="joystick/1"))
+        old_sub = state._axes["steering"].subscriber
+        pending = _with_caller(
+            _make_op(
+                RequestControl(
+                    request_id="r2",
+                    group="motion",
+                    mapping=_axis_mapping(steering="joystick/2"),
+                ),
+                "request",
+            ),
+            _ROC2,
+        )
+        ownership._handle_request(pending)
+        release = _with_caller(
+            _make_op(
+                ReleaseControl(request_id="r3", group="motion", to=_ROC2), "release"
+            ),
+            _ROC1,
+        )
+        ownership._handle_release(release)
+        old_sub.undeclare.assert_called_once()
+        assert state.get_mapping().axes["steering"].source_id == "joystick/2"
+
+    def test_emitter_follows_holds_neutralises_and_releases(self, rig):
+        session, mav, args, state, ownership = rig
+        self._take(ownership, _ROC1, _axis_mapping(steering="joy/1", throttle="joy/2"))
+        callbacks = {
+            c.args[0].rsplit("/", 1)[-1]: c.args[1]
+            for c in session.declare_subscriber.call_args_list
+        }
+        steering_cb, throttle_cb = callbacks["1"], callbacks["2"]
+        t0 = ownership._groups["motion"].connected_at
+        state._emit_last = t0
+
+        steering_cb(_mock_sample(100.0))
+        throttle_cb(_mock_sample(40.0))
+        ownership._last_sample = {"steering": t0, "throttle": t0}
+        # Slew 100 %/s on steering: 0.1 s moves it 0.1 of full scale.
+        state.emit_tick(t0 + 0.1)
+        sent = self._sent(mav)
+        assert sent[0] == mavlink2keelson._pwm_from_unit(0.1)
+        assert sent[2] == mavlink2keelson._pwm_from_unit(0.4)  # no slew limit
+
+        # Stale: steering (neutral) heads back to 0 within slew, throttle holds.
+        state.emit_tick(t0 + 0.7)
+        sent = self._sent(mav)
+        assert sent[0] == mavlink2keelson._pwm_from_unit(0.0)
+        assert sent[2] == mavlink2keelson._pwm_from_unit(0.4)
+
+        # Nothing connected: one frame of zeros, then silence.
+        ownership.disconnect_all()
+        state.emit_tick(t0 + 0.8)
+        assert self._sent(mav) == [0] * 8
+        calls = mav.mav.rc_channels_override_send.call_count
+        state.emit_tick(t0 + 0.9)
+        assert mav.mav.rc_channels_override_send.call_count == calls
+
+    def test_nothing_is_emitted_while_blocked(self, rig):
+        session, mav, args, state, ownership = rig
+        self._take(ownership, _ROC1, _axis_mapping(steering="joy/1"))
+        state.blocked = lambda: True
+        state.emit_tick(ownership._groups["motion"].connected_at + 0.1)
+        mav.mav.rc_channels_override_send.assert_not_called()
+
+    def test_samples_do_not_emit_directly(self, rig):
+        session, mav, args, state, ownership = rig
+        self._take(ownership, _ROC1, _axis_mapping(steering="joy/1"))
+        session.declare_subscriber.call_args.args[1](_mock_sample(50.0))
+        mav.mav.rc_channels_override_send.assert_not_called()
+        assert "steering" in ownership._last_sample
+
+    def test_stop_disconnects_through_the_ownership(self, rig):
+        session, mav, args, state, ownership = rig
+        self._take(ownership, _ROC1, _axis_mapping(steering="joy/1"))
+        cut = mavlink2keelson._make_estop_cut(mav, args, 0, state)
+        cut()
+        assert state.get_mapping().axes == {}
+        assert ownership.state("motion").owner.caller == _ROC1
+        assert ownership.state("motion").axes[0].source_key == ""
+
+
+class TestControlOwnershipRaces:
+    """The swap and the emitter under real threads (review of #489)."""
+
+    rig = TestControlOwnership.rig
+    _take = TestControlOwnership._take
+
+    def test_a_late_sample_from_the_old_stream_is_dropped(self, rig):
+        session, mav, args, state, ownership = rig
+        self._take(ownership, _ROC1, _axis_mapping(steering="joy/1"))
+        old_cb = session.declare_subscriber.call_args.args[1]
+        ownership.set_mapping("motion", _axis_mapping(steering="joy/2"), _ROC1)
+        ownership._last_sample.clear()
+        old_cb(_mock_sample(-100.0))
+        assert state._axes["steering"].last_value is None
+        assert "steering" not in ownership._last_sample
+
+    def test_a_swap_never_releases_or_jumps_the_output(self, rig):
+        import threading
+
+        session, mav, args, state, ownership = rig
+
+        def slow_declare(key, cb):
+            time.sleep(0.002)  # widen the swap window
+            return MagicMock()
+
+        session.declare_subscriber = MagicMock(side_effect=slow_declare)
+        self._take(ownership, _ROC1, _axis_mapping(steering="joy/1"))
+        session.declare_subscriber.call_args.args[1](_mock_sample(100.0))
+
+        stop = threading.Event()
+
+        def emit():
+            state._emit_last = time.monotonic()
+            while not stop.is_set():
+                state.emit_tick()
+                time.sleep(0.0005)
+
+        emitter = threading.Thread(target=emit)
+        emitter.start()
+        try:
+            for i in range(60):
+                ownership.set_mapping(
+                    "motion", _axis_mapping(steering=f"joy/{i % 2}"), _ROC1
+                )
+                session.declare_subscriber.call_args.args[1](_mock_sample(100.0))
+        finally:
+            stop.set()
+            emitter.join()
+
+        steering = [c.args[2] for c in mav.mav.rc_channels_override_send.call_args_list]
+        assert steering, "nothing emitted"
+        assert 0 not in steering, "a frame released the channel"
+        assert steering == sorted(steering), "the output jumped back"
+
+    def test_entity_and_subject_must_be_exact_too(self, rig, monkeypatch):
+        session, mav, args, state, ownership = rig
+        monkeypatch.setattr(
+            mavlink2keelson, "_confirmed_sysid_mygcs_mismatch", lambda *a: None
+        )
+        self._take(ownership, _ROC1)
+        for axis in (
+            _ControlAxis(subject="joystick_x_pct", entity_id="*", source_id="a"),
+            _ControlAxis(subject="**", source_id="a"),
+        ):
+            m = _ControlAxisMapping()
+            m.axes["steering"].CopyFrom(axis)
+            op = _with_caller(_make_op(m, "set_control_mapping"), _ROC1)
+            mavlink2keelson._handle_set_control_mapping(mav, args, op, 0)
+            err = ErrorResponse()
+            err.ParseFromString(op.query.reply_err.call_args.args[0])
+            assert err.code == ErrorResponse.Code.INVALID_ARGUMENT
+
+    def test_get_mapping_reports_no_dead_man_under_a_config(self, rig):
+        session, mav, args, state, ownership = rig
+        m = _axis_mapping(steering="joy/1")
+        m.max_axis_age_s = 3.0
+        m.min_interval_s = 0.2
+        self._take(ownership, _ROC1, m)
+        got = state.get_mapping()
+        assert got.max_axis_age_s == 0 and got.min_interval_s == 0
+
+    def test_the_deprecated_stop_is_never_gated(self, rig):
+        session, mav, args, state, ownership = rig
+        assert ownership.gate("vehicle_lifecycle/v1/emergency_stop", "h") == "h"

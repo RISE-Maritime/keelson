@@ -1,0 +1,23 @@
+syntax = "proto3";
+package keelson;
+
+// An executor's emergency stop latch, published by the executor itself on
+// `emergency_stop_state/{source_id}` on every change and periodically.
+// See protocols/emergency_stop.yaml and the `emergency_stop/v1` interface.
+//
+// There is no vessel-wide stop state: the vessel is stopped if any executor
+// reports LATCHED. Who stopped, why and when are not carried here; the
+// Envelope's `enclosed_at` gives the time of each sample.
+message EmergencyStopState {
+  // An enum, not a bool, so that an empty message never reads as "clear".
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    STATE_CLEAR = 1;    // the executor acts as usual
+    STATE_LATCHED = 2;  // outputs cut; every act is refused until reset
+  }
+  State state = 1;
+
+  // The STOP that is latched: the newest one received while latched. A reset
+  // must name it. Empty when clear.
+  string request_id = 2;
+}
