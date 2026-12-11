@@ -39,7 +39,15 @@ from .qos_zenoh import (
     zenoh_publisher_kwargs,
 )
 from .queue_utils import check_queue_backpressure
-from .rpc import ReplyTracker, RpcOp, RpcServer, reply_err, serve_rpc
+from .rpc import (
+    ReplyTracker,
+    RpcOp,
+    RpcServer,
+    decode_rpc_attachment,
+    encode_rpc_attachment,
+    reply_err,
+    serve_rpc,
+)
 from .signals import GracefulShutdown
 
 __all__ = [
@@ -49,6 +57,7 @@ __all__ = [
     "declare_liveliness",
     "EmergencyStopLatch",
     "LatchMismatch",
+    "decode_rpc_attachment",
     "declare_liveliness_token",
     "declare_publisher",
     "declare_publisher_for_subject",
@@ -56,6 +65,7 @@ __all__ = [
     "subject_liveliness_keys",
     "declare_rpc_interface_liveliness",
     "declare_source_liveliness",
+    "encode_rpc_attachment",
     "GracefulShutdown",
     "LivelinessMonitor",
     "PubsubSubjectLivelinessManager",

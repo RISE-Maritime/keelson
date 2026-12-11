@@ -47,6 +47,28 @@ is easy to break and easy to spot in review.
   MAVLink-shaped (it's the escape hatch). Flag this in the proto comment so
   future readers don't mistake it for an oversight.
 
+### Executors act only on connected streams
+
+A connector that drives equipment is an **executor**
+([protocol-specification.md §1, "Executors and acts"](../docs/protocol-specification.md)).
+Review it against the rules there:
+
+- it acts on a stream only while a **connection** to that exact key is in
+  force (no default subscriptions, no wildcards, no discovery);
+- a connection is made by deployment config or by an act (an RPC), never by
+  the executor itself;
+- it publishes the connections in force (SHOULD now, MUST once control
+  ownership, #485, gives them a subject);
+- it serves `emergency_stop/v1` (`keelson.scaffolding.EmergencyStopLatch`);
+  a STOP removes connections made by acts and gates the outputs, while
+  config connections stay.
+
+Callers name themselves with the `caller` RPC attachment (§3.8): their own
+`{entity_id}/{source_id}`, built with `keelson.caller_attachment(args.entity_id,
+args.source_id, operator)`. `serve_rpc` decodes it into `RpcOp.caller` (None
+when invalid) and `RpcOp.operator`, and logs both. Rank and permission lists
+name entities or entity/sources, matched with `keelson.caller_matches`.
+
 ### Pub/sub vs RPC: pick by data shape, not by convenience
 
 | Use pub/sub when… | Use a queryable RPC when… |
