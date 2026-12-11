@@ -127,6 +127,26 @@ def test_camera_capture_settings_on_a_file_are_requests_not_errors(
     topics = _get_mcap_topics(mcap_files[0])
     assert [t for t in topics if "image_compressed" in t], f"got {topics}"
 
+    stdout, stderr = camera.logs()
+    assert "Requested 1920x1080 @ 30 fps YUYV" in stdout + stderr
+
+
+@pytest.mark.e2e
+def test_camera_exits_when_the_source_cannot_be_opened(
+    connector_process_factory, temp_dir, zenoh_endpoints
+):
+    """A source that does not open is an error, not a silent run."""
+    camera = connector_process_factory(
+        "camera",
+        "camera",
+        _camera_base_args(REALM, ENTITY, SOURCE, temp_dir / "missing.mp4")
+        + ["--mode", "peer", "--listen", zenoh_endpoints["listen"]],
+    )
+    camera.start()
+    assert camera.wait(timeout=15) == 1
+    stdout, stderr = camera.logs()
+    assert "Could not open camera source" in stdout + stderr
+
 
 @pytest.mark.e2e
 def test_camera_compressed_data_recorded(

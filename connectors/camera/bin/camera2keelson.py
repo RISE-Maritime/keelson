@@ -250,6 +250,9 @@ def run(session, args):
 
     # Opening a VideoCapture object using the supplied url
     cap = open_capture(args.camera_url)
+    if not cap.isOpened():
+        logger.error("Could not open camera source: %s", args.camera_url)
+        sys.exit(1)
     fps = configure_capture(
         cap,
         width=args.width,
