@@ -149,6 +149,9 @@ is fanned out per subsystem under `<--source-id>/<sensor>` (e.g.
 | `battery_temperature_celsius` | `keelson.TimestampedFloat` | `BATTERY_STATUS` | `--source-id` |
 | <a id="navigation_target">`navigation_target`</a> | `foxglove.LocationFix` | `POSITION_TARGET_GLOBAL_INT` | `--source-id` |
 | <a id="current_mission_item">`current_mission_item`</a> | `keelson.CurrentMissionItem` | `MISSION_CURRENT` + cached mission | `--source-id` |
+| <a id="cross_track_distance_m">`cross_track_distance_m`</a> | `keelson.TimestampedFloat` | `NAV_CONTROLLER_OUTPUT` (`xtrack_error`, negated) | `--source-id` |
+| <a id="waypoint_distance_m">`waypoint_distance_m`</a> | `keelson.TimestampedFloat` | `NAV_CONTROLLER_OUTPUT` (`wp_dist`) | `--source-id` |
+| <a id="waypoint_bearing_north_deg">`waypoint_bearing_north_deg`</a> | `keelson.TimestampedFloat` | `NAV_CONTROLLER_OUTPUT` (`target_bearing`) | `--source-id` |
 | <a id="fence_enabled">`fence_enabled`</a> | `keelson.TimestampedBool` | `SYS_STATUS` | `--source-id` |
 | <a id="sensor_status">`sensor_status`</a> | `keelson.SensorStatus` | `SYS_STATUS` | `<--source-id>/<sensor>` |
 
@@ -180,9 +183,34 @@ the autopilot supplies the underlying state:
   session, and nothing is published when the autopilot's reported mission
   length (`MISSION_CURRENT.total`, on firmware that sends it) or seq disagrees
   with the cache — e.g. after another GCS changed the mission behind the
-  connector's back. A `download_mission` call refreshes the cache and resumes
+  connector's back. `total` excludes a home item the autopilot keeps in the
+  mission, so on ArduPilot (home at item 0) it is the cached length minus one;
+  the connector reads which convention applies from the autopilot's `HEARTBEAT`. A `download_mission` call refreshes the cache and resumes
   publication. `MISSION_CURRENT` streams in ArduPilot's default
   `EXTENDED_STATUS` set, so no extra `set_message_interval` is needed.
+- **`cross_track_distance_m`, `waypoint_distance_m`,
+  `waypoint_bearing_north_deg`** — the **autopilot's own mission progress**,
+  from `NAV_CONTROLLER_OUTPUT`: the cross-track distance from the active leg,
+  the distance to the active waypoint, and the bearing to it from true north
+  (0–360). These are the authoritative values; prefer them to recomputing the
+  same from position and the route. They pair with `RouteExecution.xtd_m`,
+  `distance_to_next_waypoint_m` and `bearing_to_next_deg`.
+  - **Sign.** `cross_track_distance_m` is **+starboard / −port**, keelson's
+    convention. ArduPilot's `xtrack_error` is the opposite (+port), measured in
+    SITL on a deliberate overshoot, so the connector negates it.
+  - **ArduPilot only.** The sign on PX4 has not been checked.
+  - **Only with a waypoint.** ArduPilot streams the message in its navigating
+    modes and sends nothing in HOLD or MANUAL. With no waypoint (GUIDED before
+    a target is set, or steering by heading) it sends all three values as
+    zero, which is not published. Silence on these subjects therefore means
+    "no waypoint", not a fault.
+  - **Not in CIRCLE**, where the values describe the circle instead: an
+    unsigned distance to it, and the distance and bearing to its centre. A
+    *mission* step that loiters for a number of turns does the same in AUTO
+    and **is** published: ignore the three subjects during such a step.
+  - In LOITER the distance is to the hold point and the cross-track is 0.
+  - `nav_bearing` is deliberately not published: it is the heading the
+    controller commands, not a bearing to the waypoint.
 - **`fence_enabled`** — whether the geofence is **currently being enforced**,
   surfaced from the `MAV_SYS_STATUS_GEOFENCE` bit of `SYS_STATUS` (the real
   autopilot state, *not* an echo of the last `enable_geofence` RPC). It

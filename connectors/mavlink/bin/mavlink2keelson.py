@@ -471,9 +471,19 @@ _MAV_STATE_TO_VEHICLE_STATE = {
 # different firmware. Written and read only on the recv thread, by dispatch().
 _AUTOPILOT_BY_COMPONENT: dict[Tuple[int, int], int] = {}
 
+# The flight mode each autopilot component reports, kept the same way.
+_MODE_BY_COMPONENT: dict[Tuple[int, int], str] = {}
+
 
 def _component_of(msg) -> Tuple[int, int]:
     return msg.get_srcSystem(), msg.get_srcComponent()
+
+
+def _is_ardupilot(msg) -> bool:
+    return (
+        _AUTOPILOT_BY_COMPONENT.get(_component_of(msg))
+        == mavlink_dialect.MAV_AUTOPILOT_ARDUPILOTMEGA
+    )
 
 
 def map_heartbeat(msg, ts: int) -> Mapping:
@@ -490,6 +500,7 @@ def map_heartbeat(msg, ts: int) -> Mapping:
         return
     _AUTOPILOT_BY_COMPONENT[_component_of(msg)] = msg.autopilot
     mode_name = mavutil.mode_string_v10(msg)
+    _MODE_BY_COMPONENT[_component_of(msg)] = mode_name
     armed = bool(msg.base_mode & mavlink_dialect.MAV_MODE_FLAG_SAFETY_ARMED)
     state = _MAV_STATE_TO_VEHICLE_STATE.get(
         msg.system_status, VehicleState.STATE_UNKNOWN
@@ -712,10 +723,7 @@ def map_vibration(msg, ts: int) -> Mapping:
     # "not to mavlink spec" (its VIBRATION.hpp): x and y are gyro metrics, so
     # they are not a body-axis acceleration vector. Until the component's
     # HEARTBEAT says which firmware it is, they are not published either.
-    if (
-        _AUTOPILOT_BY_COMPONENT.get(_component_of(msg))
-        == mavlink_dialect.MAV_AUTOPILOT_ARDUPILOTMEGA
-    ):
+    if _is_ardupilot(msg):
         yield "vibration_mpss", "", enclose_from_decomposed_vector(
             x=msg.vibration_x,
             y=msg.vibration_y,
@@ -822,6 +830,21 @@ _MISSION_CACHE_LOCK = threading.Lock()
 _CACHED_MISSION: Optional[Mission] = None
 
 
+def _expected_mission_totals(msg, n_items: int) -> set:
+    """The MISSION_CURRENT.total values consistent with a cached mission of
+    ``n_items`` wire items.
+
+    ArduPilot keeps its home location as mission item 0, and `total` excludes
+    it: in SITL a 4-item upload (home + 3 waypoints) downloads as 4 and streams
+    total=3 (keelson #177). PX4 keeps home outside the mission, so `total`
+    counts every item. Until the component's HEARTBEAT says which firmware it
+    is, either is accepted.
+    """
+    if _component_of(msg) not in _AUTOPILOT_BY_COMPONENT:
+        return {n_items, n_items - 1}
+    return {n_items - 1} if _is_ardupilot(msg) else {n_items}
+
+
 def _set_cached_mission(mission: Optional[Mission]) -> None:
     global _CACHED_MISSION
     with _MISSION_CACHE_LOCK:
@@ -834,7 +857,7 @@ def map_mission_current(msg, ts: int) -> Mapping:
     if mission is None or not mission.items:
         return
     total = getattr(msg, "total", 0)
-    if total and total != len(mission.items):
+    if total and total not in _expected_mission_totals(msg, len(mission.items)):
         logger.debug(
             "MISSION_CURRENT total=%d disagrees with cached mission length %d "
             "— cache stale, skipping current_mission_item",
@@ -856,6 +879,51 @@ def map_mission_current(msg, ts: int) -> Mapping:
     yield "current_mission_item", "", enclose(payload.SerializeToString())
 
 
+# ArduPilot's NAV_CONTROLLER_OUTPUT.xtrack_error is positive to PORT of the
+# track. Measured in SITL (Rover 4.5, a 90 deg starboard turn into an eastbound
+# leg, the overshoot north of the track): xtrack_error was +2.19 m where the
+# geometric cross-track from GLOBAL_POSITION_INT was 2.20 m to port, and the two
+# were equal and opposite on every sample of the leg. keelson's convention,
+# shared with RouteExecution.xtd_m, is +starboard / -port, so the value is
+# negated. A sign-flipped cross-track on a track-keeping display is actively
+# dangerous rather than merely wrong: change this only against a new SITL run.
+ARDUPILOT_XTRACK_SIGN_TO_STARBOARD = -1.0
+
+
+def map_nav_controller_output(msg, ts: int) -> Mapping:
+    # The autopilot's own view of mission progress: the authoritative versions of
+    # values a consumer would otherwise recompute from position and the route.
+    # ArduPilot sends none in HOLD or MANUAL, even when requested with
+    # set_message_interval, and a steady stream in AUTO with nobody asking.
+    #
+    # ArduPilot only: PX4 sends the message too, but the sign of its
+    # xtrack_error has not been checked.
+    if not _is_ardupilot(msg):
+        return
+    # ArduPilot's way of saying "no waypoint", e.g. in GUIDED before a target is
+    # set, or steering by heading (measured in SITL). Published as is, it would
+    # read as "on the track, at the waypoint".
+    if msg.xtrack_error == msg.wp_dist == msg.target_bearing == 0:
+        return
+    # In CIRCLE, xtrack_error is the unsigned distance to the circle, and the
+    # distance and bearing are to its centre, where the vessel never goes.
+    if _MODE_BY_COMPONENT.get(_component_of(msg)) == "CIRCLE":
+        return
+    # `nav_bearing` is deliberately NOT published: it is the heading the
+    # controller is commanding, not a bearing to the waypoint, and it is not
+    # what a track display wants. `alt_error`, `aspd_error` and the roll/pitch
+    # demands are irrelevant to a surface vessel.
+    yield "cross_track_distance_m", "", enclose_from_float(
+        ARDUPILOT_XTRACK_SIGN_TO_STARBOARD * msg.xtrack_error, timestamp=ts
+    )
+    yield "waypoint_distance_m", "", enclose_from_float(
+        float(msg.wp_dist), timestamp=ts
+    )
+    yield "waypoint_bearing_north_deg", "", enclose_from_float(
+        float(msg.target_bearing) % 360.0, timestamp=ts
+    )
+
+
 # Dispatch table. Keyed by MAVLink message-name string (msg.get_type()).
 MESSAGE_HANDLERS: dict[str, Callable[..., Mapping]] = {
     "HEARTBEAT": map_heartbeat,
@@ -874,6 +942,7 @@ MESSAGE_HANDLERS: dict[str, Callable[..., Mapping]] = {
     "BATTERY_STATUS": map_battery_status,
     "POSITION_TARGET_GLOBAL_INT": map_position_target_global_int,
     "MISSION_CURRENT": map_mission_current,
+    "NAV_CONTROLLER_OUTPUT": map_nav_controller_output,
 }
 
 # Static, parser-supported subject vocabulary — every subject any MESSAGE_HANDLERS
@@ -920,6 +989,9 @@ MAVLINK_SUPPORTED_SUBJECTS = (
     "battery_temperature_celsius",
     "navigation_target",
     "current_mission_item",
+    "cross_track_distance_m",
+    "waypoint_distance_m",
+    "waypoint_bearing_north_deg",
 )
 
 
