@@ -156,6 +156,7 @@ orientation_quaternion:                 keelson.TimestampedQuaternion
 ### Vessel dimensions ###
 length_over_all_m:                      keelson.TimestampedFloat
 breadth_over_all_m:                     keelson.TimestampedFloat
+vessel_outline_m:                       keelson.VesselOutline      # Static: named hull outline in metres relative to CCRP, x forward, y starboard
 
 draught_mean_m:                         keelson.TimestampedFloat
 draught_max_m:                          keelson.TimestampedFloat

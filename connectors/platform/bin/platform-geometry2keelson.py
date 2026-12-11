@@ -13,6 +13,7 @@ import json
 import logging
 import argparse
 import threading
+from math import isfinite
 from pathlib import Path
 
 import zenoh
@@ -24,6 +25,7 @@ from keelson.payloads.Primitives_pb2 import (
     TimestampedInt,
     TimestampedString,
 )
+from keelson.payloads.VesselOutline_pb2 import VesselOutline
 from keelson.payloads.foxglove.FrameTransform_pb2 import FrameTransform
 from keelson.scaffolding import (
     setup_logging,
@@ -37,6 +39,7 @@ from keelson.scaffolding import (
 )
 
 logger = logging.getLogger("platform-geometry")
+OUTLINE_SUBJECT = "vessel_outline_m"
 
 
 def _find_schema_path() -> Path:
@@ -86,6 +89,8 @@ def _pubsub_subjects_for_config(config: dict) -> set:
         subjects.add("imo_number")
     if config.get("frame_transforms"):
         subjects.add("frame_transform")
+    if config.get("vessel_outlines"):
+        subjects.add(OUTLINE_SUBJECT)
     return subjects
 
 
@@ -113,12 +118,27 @@ def get_config() -> dict:
         return dict(_config)
 
 
+def _validate_config(config: dict) -> None:
+    validate(config, _load_schema())
+    for name, outline in config.get("vessel_outlines", {}).items():
+        points = {tuple(point) for point in outline["coordinates_m"]}
+        try:
+            finite = all(isfinite(x) and isfinite(y) for x, y in points)
+        except OverflowError:
+            finite = False
+        if not finite or len(points) < 3:
+            raise ValidationError(
+                f"vessel_outlines.{name}.coordinates_m needs at least three "
+                "distinct finite points"
+            )
+
+
 def set_config(new_config: dict) -> None:
-    validate(new_config, _load_schema())
+    _validate_config(new_config)
     with _config_lock:
         _config.clear()
         _config.update(new_config)
-    _sync_subject_tokens(new_config)
+        _sync_subject_tokens(new_config)
     logger.info("Configuration updated")
 
 
@@ -205,6 +225,27 @@ def run(session: zenoh.Session, args: argparse.Namespace):
                 put(
                     session,
                     key_boa,
+                    enclose(payload.SerializeToString(), enclosed_at=timestamp),
+                )
+
+            for name, outline in config.get("vessel_outlines", {}).items():
+                coordinates = outline["coordinates_m"]
+                if coordinates[0] == coordinates[-1]:
+                    coordinates = coordinates[:-1]
+                payload = VesselOutline()
+                payload.timestamp.FromNanoseconds(timestamp)
+                for x, y in coordinates:
+                    payload.points.add(x=x, y=y)
+                key = construct_pubsub_key(
+                    args.realm,
+                    args.entity_id,
+                    OUTLINE_SUBJECT,
+                    f"{args.source_id}/{name}",
+                )
+                logger.debug("Putting to %s", key)
+                put(
+                    session,
+                    key,
                     enclose(payload.SerializeToString(), enclosed_at=timestamp),
                 )
 
@@ -324,7 +365,7 @@ if __name__ == "__main__":
     # Load and validate json config file
     try:
         initial_config = json.loads(args.config.read_text(encoding="UTF-8"))
-        validate(initial_config, _load_schema())
+        _validate_config(initial_config)
         _config.update(initial_config)
     except json.JSONDecodeError:
         logger.exception("The provided config file is not valid JSON!")
