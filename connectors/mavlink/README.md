@@ -212,6 +212,7 @@ Related Zenoh flags:
 | `--throttle-channel` | autodetect | RC channel the `"throttle"` manual-control axis drives. Must match the autopilot's `RCMAP_THROTTLE`. Autodetected on first run. |
 | `--config-file` | `${KEELSON_STATE_DIR:-~/.keelson}/mavlink-{entity_id}.json` | Per-vehicle cache file for the autodetected channel mapping (see "Channel autodetect" below). Set `KEELSON_STATE_DIR` to redirect the cache directory (recommended for container deployments — mount a volume and point the env var at it so the cache survives container restarts). |
 | `--injection-config` | none | Path to a YAML injection-mapping file. Absent → no injection subscriptions; see "Downlink: sensor injection" below. |
+| `--control-config` | none | Path to a YAML control config (`protocols/control_ownership.yaml`). With it, only a group's owner may set the control mapping or call the group's procedures, and control moves with `control_ownership/v1`; see "Control ownership" in `ZENOH_API.md`. Absent → any caller may set the mapping. |
 | `--strict-rates` | off | Turn injection rate-floor warnings and silent-producer warnings into a `RuntimeError` that exits the connector. Useful for CI / pre-deploy validation. See "Rate monitoring" in the injection section. |
 
 ### Channel autodetect

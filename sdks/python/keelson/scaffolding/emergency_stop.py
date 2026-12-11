@@ -65,12 +65,16 @@ class EmergencyStopLatch:
         cut: Callable[[], None],
         snapshot_period_s: float = 5.0,
         log: Optional[logging.Logger] = None,
+        may_reset: Optional[Callable[[RpcOp], bool]] = None,
     ) -> None:
         self._session = session
         self._base_path = base_path
         self._entity_id = entity_id
         self._source_id = source_id
         self._cut = cut
+        # Who may clear a stop, judged from the reset call (its caller). None:
+        # anyone. Control ownership supplies it from its `may_reset` list.
+        self.may_reset = may_reset
         self._snapshot_period_s = snapshot_period_s
         self._log = log or logger
 
@@ -208,6 +212,12 @@ class EmergencyStopLatch:
         op.reply_ok(self.trigger(request.request_id))
 
     def _handle_reset(self, op: RpcOp) -> None:
+        if self.may_reset is not None and not self.may_reset(op):
+            op.reply_err(
+                f"caller {op.caller or '(none)'} may not reset this executor",
+                ErrorResponse.Code.PERMISSION_DENIED,
+            )
+            return
         request = ResetRequest()
         request.ParseFromString(op.request_bytes)
         try:

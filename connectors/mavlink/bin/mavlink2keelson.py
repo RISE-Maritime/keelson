@@ -128,11 +128,17 @@ from keelson.interfaces.MavlinkCommand_pb2 import (
 )
 from keelson.payloads.foxglove.LocationFix_pb2 import LocationFix
 from keelson.payloads.LocationFixQuality_pb2 import LocationFixQuality
+from keelson.payloads.ControlOwnershipState_pb2 import ControlOwnershipState
 from keelson.scaffolding import (
+    ControlConfig,
+    ControlConfigError,
+    ControlOwnership,
     EmergencyStopLatch,
     GracefulShutdown,
     RpcOp,
     add_common_arguments,
+    check_exact_mapping,
+    load_control_config,
     create_zenoh_config,
     declare_liveliness,
     declare_publisher,
@@ -1397,6 +1403,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "subscriptions are installed.",
     )
     parser.add_argument(
+        "--control-config",
+        type=Path,
+        default=None,
+        help="Path to a YAML control config (protocols/control_ownership.yaml): "
+        "ranks, may_reset and control groups with per-axis on_stale, "
+        "stale_after_s and slew. With it, only a group's owner may set the "
+        "control mapping or call the group's procedures, and control is "
+        "moved with control_ownership/v1. Without it, any caller may set the "
+        "mapping (today's behaviour).",
+    )
+    parser.add_argument(
         "--strict-rates",
         action="store_true",
         help="Raise RuntimeError when an injection-mapping trigger subject's "
@@ -1493,6 +1510,10 @@ class _AxisRuntime:
 # (~3 s).
 _DEFAULT_MAX_AXIS_AGE_S: float = 1.0
 
+# Emission period with a control config: a fixed-rate emitter applies each
+# axis's on_stale and slew limit, instead of emitting per sample.
+_EMIT_PERIOD_S: float = 0.1
+
 
 class ControlAxisState:
     """Owns the live per-axis subscriber set + emits MAVLink
@@ -1535,12 +1556,27 @@ class ControlAxisState:
         # mapping is installed. Wired to the emergency stop latch, so a
         # mapping installed by a call that raced a STOP drives nothing.
         self.blocked: Callable[[], bool] = lambda: False
+        # Control ownership (--control-config). None: today's behaviour,
+        # sample-driven emission with the caller's dead-man. Set: exact
+        # streams only, and the emitter thread applies on_stale and slew.
+        self.ownership = None
+        # Per-axis output in [-1, 1] as last sent, for the slew limit.
+        self._outputs: dict[str, float] = {}
+        self._released: bool = True
+        self._emit_last: float = 0.0
+        self._emitter: Optional[threading.Thread] = None
+        self._emitter_stop = threading.Event()
 
     def set_mapping(self, mapping: ControlAxisMapping) -> None:
         """Replace the active mapping atomically. Validates axis names
         and channel availability; raises ValueError on unknown axes."""
         # Validate up-front so partial-apply isn't possible.
-        for axis_name in mapping.axes:
+        if self.ownership is not None:
+            # A control config requires one exact stream per axis.
+            check_exact_mapping(mapping)
+        for axis_name, axis_cfg in mapping.axes.items():
+            if not axis_cfg.subject:
+                raise ValueError(f"axis {axis_name!r} has empty subject")
             if axis_name not in RECOGNISED_AXES:
                 raise ValueError(
                     f"unknown axis {axis_name!r}; recognised: {sorted(RECOGNISED_AXES)}"
@@ -1552,16 +1588,52 @@ class ControlAxisState:
                     f"to be resolved (channel autodetect didn't run?)"
                 )
 
-        # Undeclare any current subscribers, then install new ones.
+        # Declare the new subscribers first, then swap the set in one step
+        # under the lock and undeclare the old ones: the emitter never sees
+        # a half-installed set, and a sample still queued for an old
+        # subscriber is dropped by _on_sample (bound to its runtime).
+        new_axes: dict[str, _AxisRuntime] = {}
+        try:
+            for axis_name, axis_cfg in mapping.axes.items():
+                entity_id = axis_cfg.entity_id or self._args.entity_id
+                subject = axis_cfg.subject
+                source_id = axis_cfg.source_id or "**"
+                key = keelson.construct_pubsub_key(
+                    self._args.realm,
+                    entity_id,
+                    subject,
+                    source_id,
+                )
+                logger.info(
+                    "control axis %s: subscribing to %s " "(unipolar=%s invert=%s)",
+                    axis_name,
+                    key,
+                    axis_cfg.unipolar,
+                    axis_cfg.invert,
+                )
+                runtime = _AxisRuntime(
+                    name=axis_name,
+                    config=ControlAxis(
+                        entity_id=entity_id,
+                        subject=subject,
+                        source_id=source_id,
+                        unipolar=axis_cfg.unipolar,
+                        invert=axis_cfg.invert,
+                    ),
+                    subscriber=None,
+                )
+                runtime.subscriber = self._session.declare_subscriber(
+                    key,
+                    lambda sample, _rt=runtime: self._on_sample(_rt, sample),
+                )
+                new_axes[axis_name] = runtime
+        except Exception:
+            self._undeclare(new_axes.values())
+            raise
+
         with self._lock:
-            for axis in self._axes.values():
-                try:
-                    axis.subscriber.undeclare()
-                except Exception:  # noqa: BLE001
-                    logger.exception(
-                        "Failed to undeclare axis %s subscriber", axis.name
-                    )
-            self._axes.clear()
+            old_axes = list(self._axes.values())
+            self._axes = new_axes
             self._min_interval_s = mapping.min_interval_s
             # proto3 0 = "unset" — substitute the connector default. There
             # is no way to express "no dead-man" by design; see the proto
@@ -1571,61 +1643,145 @@ class ControlAxisState:
                 if mapping.max_axis_age_s > 0
                 else _DEFAULT_MAX_AXIS_AGE_S
             )
+            if self.ownership is not None and (
+                mapping.max_axis_age_s > 0 or mapping.min_interval_s > 0
+            ):
+                logger.info(
+                    "max_axis_age_s=%.2f and min_interval_s=%.2f ignored: the "
+                    "control config's stale_after_s and the fixed-rate emitter "
+                    "apply",
+                    mapping.max_axis_age_s,
+                    mapping.min_interval_s,
+                )
             self._last_emit_at = 0.0
             self._emitting = False
+        self._undeclare(old_axes)
 
-        for axis_name, axis_cfg in mapping.axes.items():
-            entity_id = axis_cfg.entity_id or self._args.entity_id
-            subject = axis_cfg.subject
-            source_id = axis_cfg.source_id or "**"
-            if not subject:
-                raise ValueError(f"axis {axis_name!r} has empty subject")
-            key = keelson.construct_pubsub_key(
-                self._args.realm,
-                entity_id,
-                subject,
-                source_id,
-            )
-            logger.info(
-                "control axis %s: subscribing to %s " "(unipolar=%s invert=%s)",
-                axis_name,
-                key,
-                axis_cfg.unipolar,
-                axis_cfg.invert,
-            )
-            normalised = ControlAxis(
-                entity_id=entity_id,
-                subject=subject,
-                source_id=source_id,
-                unipolar=axis_cfg.unipolar,
-                invert=axis_cfg.invert,
-            )
-            sub = self._session.declare_subscriber(
-                key,
-                lambda sample, _axis=axis_name: self._on_sample(_axis, sample),
-            )
-            with self._lock:
-                self._axes[axis_name] = _AxisRuntime(
-                    name=axis_name,
-                    config=normalised,
-                    subscriber=sub,
-                )
+    @staticmethod
+    def _undeclare(runtimes) -> None:
+        for axis in runtimes:
+            if axis.subscriber is None:
+                continue
+            try:
+                axis.subscriber.undeclare()
+            except Exception:  # noqa: BLE001
+                logger.exception("Failed to undeclare axis %s subscriber", axis.name)
 
     def get_mapping(self) -> ControlAxisMapping:
         # max_axis_age_s reflects the *effective* dead-man window — if
         # the caller set 0 to mean "default", the substituted 1.0 surfaces
         # here so the operator can see what's actually gating emission.
         with self._lock:
+            axes = {name: axis.config for name, axis in self._axes.items()}
+            if self.ownership is not None:
+                # Neither applies under a control config: report them unset.
+                return ControlAxisMapping(axes=axes)
             return ControlAxisMapping(
-                axes={name: axis.config for name, axis in self._axes.items()},
+                axes=axes,
                 min_interval_s=self._min_interval_s,
                 max_axis_age_s=self._max_axis_age_s,
             )
 
     def close(self) -> None:
+        self._emitter_stop.set()
+        if self._emitter is not None:
+            self._emitter.join(timeout=2.0)
         self.set_mapping(ControlAxisMapping())
 
-    def _on_sample(self, axis_name: str, sample: "zenoh.Sample") -> None:
+    # -- with a control config ---------------------------------------------
+
+    def start_emitter(self) -> None:
+        """Start the fixed-rate emitter (control config only)."""
+        self._emit_last = time.monotonic()
+        self._emitter = threading.Thread(
+            target=self._emit_loop, name="control-axis-emitter", daemon=True
+        )
+        self._emitter.start()
+
+    def _emit_loop(self) -> None:
+        while not self._emitter_stop.wait(_EMIT_PERIOD_S):
+            try:
+                self.emit_tick()
+            except Exception:  # noqa: BLE001
+                logger.exception("control axis emitter failed")
+
+    def emit_tick(self, now: Optional[float] = None) -> None:
+        """One RC_CHANNELS_OVERRIDE from the ownership's view of each axis:
+        live follows its stream, stale applies on_stale (hold the last
+        output, or neutral), unconnected releases the channel. Every change
+        of output is slew-limited. Nothing is sent while blocked."""
+        ownership = self.ownership
+        now = time.monotonic() if now is None else now
+        dt = max(0.0, now - self._emit_last)
+        self._emit_last = now
+        if self.blocked():
+            self._outputs.clear()
+            self._released = True
+            return
+        Input = ControlOwnershipState.Axis.Input
+        OnStale = ControlOwnershipState.Axis.OnStale
+        channels = [0] * 8
+        driving = False
+        with self._lock:
+            for name in RECOGNISED_AXES:
+                group = ownership.config.group_of_axis(name)
+                if group is None:
+                    continue
+                axis_cfg = group.axes[name]
+                state = ownership.axis_input(name, now)
+                runtime = self._axes.get(name)
+                if state == Input.INPUT_NONE:
+                    self._outputs.pop(name, None)
+                    continue
+                previous = self._outputs.get(name, 0.0)
+                if runtime is None:
+                    # Being swapped out: release the channel, keep the slew
+                    # memory in case it comes back.
+                    continue
+                if state == Input.INPUT_LIVE and runtime.last_value is not None:
+                    target = _scale_axis_value(
+                        runtime.last_value,
+                        unipolar=runtime.config.unipolar,
+                        invert=runtime.config.invert,
+                    )
+                elif state == Input.INPUT_LIVE or (
+                    axis_cfg.on_stale == OnStale.ON_STALE_HOLD
+                ):
+                    # Live with no sample yet (a fresh connection): hold until
+                    # the first one, so a handover has no gap.
+                    target = previous
+                else:
+                    target = 0.0
+                if axis_cfg.slew_pct_per_s is not None:
+                    step = axis_cfg.slew_pct_per_s / 100.0 * dt
+                    target = previous + max(-step, min(step, target - previous))
+                self._outputs[name] = target
+                channel = getattr(self._args, RECOGNISED_AXES[name], None)
+                if channel is not None and 1 <= channel <= 8:
+                    channels[channel - 1] = _pwm_from_unit(target)
+                    driving = True
+        if not driving:
+            if self._released:
+                return
+            # One frame of zeros hands every channel back at once, rather
+            # than waiting for the autopilot's override timeout.
+            self._released = True
+        else:
+            self._released = False
+        self._send_override(channels)
+
+    def _send_override(self, channels: list[int]) -> None:
+        try:
+            self._mav.mav.rc_channels_override_send(
+                self._args.target_system,
+                0,  # target component (0 = any)
+                *channels,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Failed to send RC_CHANNELS_OVERRIDE")
+
+    def _on_sample(self, runtime: "_AxisRuntime", sample: "zenoh.Sample") -> None:
+        axis_name = runtime.name
         try:
             _, _, payload_bytes = keelson.uncover(bytes(sample.payload.to_bytes()))
             msg = TimestampedFloat()
@@ -1637,10 +1793,15 @@ class ControlAxisState:
         now = time.time()
         with self._lock:
             axis = self._axes.get(axis_name)
-            if axis is None:
+            if axis is not runtime:
+                # A sample still queued for a subscriber already swapped out.
                 return
             axis.last_value = float(msg.value)
             axis.last_received_at = now
+            if self.ownership is not None:
+                # The emitter sends; a sample only refreshes the axis.
+                self.ownership.sample(axis_name)
+                return
             if self.blocked():
                 return
             # Throttle gate.
@@ -2835,10 +2996,15 @@ def _build_rpc_handlers(
     args: argparse.Namespace,
     target_component: int,
     estop: Optional[EmergencyStopLatch] = None,
+    ownership: Optional[ControlOwnership] = None,
+    interface: Optional[str] = None,
 ) -> dict[str, Callable[[RpcOp], None]]:
     built = {}
     for proc, handler in handlers.items():
         bound = functools.partial(handler, mav, args, target_component=target_component)
+        if ownership is not None and interface is not None:
+            # Inside the latch guard: a latched stop refuses first.
+            bound = ownership.gate(f"{interface}/v1/{proc}", bound)
         if estop is not None and proc not in _SERVED_WHILE_LATCHED:
             bound = estop.guard(bound)
         built[proc] = bound
@@ -2851,6 +3017,7 @@ def _setup_rpc_queryables(
     mav,
     target_component: int,
     estop: Optional[EmergencyStopLatch] = None,
+    ownership: Optional[ControlOwnership] = None,
 ) -> list:
     """Serve every RPC interface the connector implements, one
     :func:`serve_rpc` call per ``(interface, version)``. Each call declares
@@ -2866,7 +3033,9 @@ def _setup_rpc_queryables(
             responder_id=args.source_id,
             interface=interface,
             version="v1",
-            handlers=_build_rpc_handlers(handlers, mav, args, target_component, estop),
+            handlers=_build_rpc_handlers(
+                handlers, mav, args, target_component, estop, ownership, interface
+            ),
             log=logger,
         )
         queryables.extend(server.queryables)
@@ -3812,6 +3981,10 @@ _FLIGHT_TERMINATION_UNSUPPORTED_TYPES = frozenset(
 # link must not leave the vehicle armed behind a LATCHED state.
 _CUT_ATTEMPTS = 3
 _CUT_ACK_TIMEOUT_S = 1.0
+# With the cut's worst case (3 s) this keeps a stop's reply inside the 5 s a
+# stopper waits.
+_HOLD_ATTEMPTS = 2
+_HOLD_ACK_TIMEOUT_S = 0.75
 
 
 def _cut_outputs(mav, args, target_component: int):
@@ -3868,13 +4041,82 @@ def _cut_outputs_once(mav, args, target_component: int):
     return result, raw, detail
 
 
+def _hold_after_cut(mav, args, target_component: int) -> None:
+    """Leave any mode that follows an order, so a mission or target accepted
+    before the stop cannot resume on re-arming (spec §1 rules 6 and 8).
+    Rover/boat only: the other classes get flight termination. Never raises,
+    and runs after the cut, so it can neither delay nor fail it."""
+    if (
+        getattr(args, "_vehicle_type", None)
+        not in _FLIGHT_TERMINATION_UNSUPPORTED_TYPES
+    ):
+        return
+    detail = "the autopilot has no HOLD mode"
+    try:
+        mode_id = (mav.mode_mapping() or {}).get("HOLD")
+        if isinstance(mode_id, int):
+            cmd = mavlink_dialect.MAV_CMD_DO_SET_MODE
+            for _ in range(_HOLD_ATTEMPTS):
+                _send_command_long(
+                    mav,
+                    args.target_system,
+                    target_component,
+                    cmd,
+                    float(mavlink_dialect.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED),
+                    float(mode_id),
+                )
+                result, _, detail = _wait_command_ack(
+                    mav, cmd, timeout=_HOLD_ACK_TIMEOUT_S
+                )
+                if result == CommandResult.COMMAND_RESULT_ACCEPTED:
+                    return
+                detail = detail or f"result {CommandResult.Name(result)}"
+    except Exception:  # noqa: BLE001
+        logger.exception("Emergency stop: switching to HOLD failed")
+        detail = "see the exception above"
+    logger.error(
+        "Emergency stop: HOLD mode NOT confirmed (%s); an order accepted before "
+        "the stop may resume after reset and arming. Stop again to retry.",
+        detail,
+    )
+
+
+def _check_control_config(config: ControlConfig) -> None:
+    """What mavlink2keelson needs of a control config, beyond the SDK's
+    checks: only the axes it drives, all in one group, and that group gating
+    set_control_mapping (otherwise anyone could connect streams to them)."""
+    with_axes = [g for g in config.groups.values() if g.axes]
+    for group in with_axes:
+        unknown = set(group.axes) - set(RECOGNISED_AXES)
+        if unknown:
+            raise ControlConfigError(
+                f"groups.{group.name}.axes: {sorted(unknown)} not driven by "
+                f"mavlink2keelson; recognised: {sorted(RECOGNISED_AXES)}"
+            )
+    if len(with_axes) > 1:
+        raise ControlConfigError(
+            "mavlink2keelson drives one RC override: put every axis in one group"
+        )
+    if with_axes and not with_axes[0].gates("vehicle_control/v1/set_control_mapping"):
+        raise ControlConfigError(
+            f"groups.{with_axes[0].name}.procedures must list "
+            f"vehicle_control/v1/set_control_mapping"
+        )
+
+
 def _make_estop_cut(mav, args, target_component: int, control_axis_state):
-    """The latch's cut action: drop every control-axis connection, then cut
-    the autopilot's outputs. Safe to repeat."""
+    """The latch's cut action: drop every control-axis connection, cut the
+    autopilot's outputs, then leave any mode that follows an order. Safe to
+    repeat."""
 
     def _cut() -> None:
-        control_axis_state.set_mapping(ControlAxisMapping())
+        ownership = getattr(args, "_ownership", None)
+        if ownership is not None:
+            ownership.disconnect_all()
+        else:
+            control_axis_state.set_mapping(ControlAxisMapping())
         _cut_outputs(mav, args, target_component)
+        _hold_after_cut(mav, args, target_component)
 
     return _cut
 
@@ -4081,10 +4323,25 @@ def _handle_set_control_mapping(
         )
         return
     control_axis_state = args._control_axis_state
+    ownership: Optional[ControlOwnership] = getattr(args, "_ownership", None)
     try:
-        control_axis_state.set_mapping(req)
+        if ownership is not None:
+            # Recorded by the ownership, and refused if the caller lost
+            # control while the SYSID_MYGCS read above ran.
+            ownership.set_mapping(
+                ownership.group_for("vehicle_control/v1/set_control_mapping"),
+                req,
+                op.caller,
+            )
+        else:
+            control_axis_state.set_mapping(req)
+    except PermissionError as exc:
+        op.reply_err(
+            f"set_control_mapping: {exc}", ErrorResponse.Code.PERMISSION_DENIED
+        )
+        return
     except ValueError as exc:
-        op.reply_err(f"set_control_mapping: {exc}")
+        op.reply_err(f"set_control_mapping: {exc}", ErrorResponse.Code.INVALID_ARGUMENT)
         return
     # A STOP may have latched while this call was past the guard (the
     # SYSID_MYGCS read above takes time). The latch is set before its cut
@@ -4092,7 +4349,10 @@ def _handle_set_control_mapping(
     # latch: a mapping never survives a STOP into the reset.
     estop: Optional[EmergencyStopLatch] = getattr(args, "_estop", None)
     if estop is not None and estop.latched:
-        control_axis_state.set_mapping(ControlAxisMapping())
+        if ownership is not None:
+            ownership.disconnect_all()
+        else:
+            control_axis_state.set_mapping(ControlAxisMapping())
         op.reply_err("emergency stop latched", ErrorResponse.Code.INVALID_STATE)
         return
     op.query.reply(op.reply_key, ControlAxisMappingAck().SerializeToString())
@@ -4280,6 +4540,24 @@ def run(args: argparse.Namespace) -> int:
             injection_config.summarise(injection_mappings),
         )
 
+    control_config: Optional[ControlConfig] = None
+    if args.control_config is not None:
+        control_config = load_control_config(args.control_config)
+        _check_control_config(control_config)
+        logger.info(
+            "Loaded control config from %s: groups %s",
+            args.control_config,
+            sorted(control_config.groups),
+        )
+    else:
+        logger.warning(
+            "No --control-config: any caller may set the control mapping, "
+            "and nothing publishes the connections in force"
+        )
+    liveliness_subjects = list(MAVLINK_SUPPORTED_SUBJECTS)
+    if control_config is not None:
+        liveliness_subjects += ["control_ownership", "control_ownership_event"]
+
     rate_limits: dict[str, Tuple[float, float]] = {}
     for m in injection_mappings:
         band = INJECTION_RATE_LIMITS.get(m.spec.mavlink_message)
@@ -4317,7 +4595,7 @@ def run(args: argparse.Namespace) -> int:
             args.realm,
             args.entity_id,
             args.source_id,
-            pubsub_subjects=MAVLINK_SUPPORTED_SUBJECTS,
+            pubsub_subjects=liveliness_subjects,
         ),
     ):
         logger.info("Declared liveliness tokens (source + subjects)")
@@ -4370,6 +4648,7 @@ def run(args: argparse.Namespace) -> int:
 
         control_axis_state: Optional[ControlAxisState] = None
         estop: Optional[EmergencyStopLatch] = None
+        ownership: Optional[ControlOwnership] = None
         rpc_queryables: list = []
         try:
             # Wait for the first HEARTBEAT before reading params — the
@@ -4391,6 +4670,14 @@ def run(args: argparse.Namespace) -> int:
             )
 
             args.steering_channel, args.throttle_channel = _resolve_channels(mav, args)
+            if control_config is not None:
+                for group in control_config.groups.values():
+                    for axis in group.axes:
+                        if getattr(args, RECOGNISED_AXES[axis], None) is None:
+                            raise RuntimeError(
+                                f"control config axis {axis!r}: its RC channel "
+                                f"could not be resolved"
+                            )
 
             # manual_control's RC_CHANNELS_OVERRIDE is silently dropped by
             # ArduPilot unless --source-system matches SYSID_MYGCS — warn
@@ -4429,12 +4716,35 @@ def run(args: argparse.Namespace) -> int:
                 ),
                 log=logger,
             )
+            if control_config is not None:
+                # Created before the latch serves, so its cut and the
+                # reset's may_reset gate see the ownership from the first call.
+                ownership = ControlOwnership(
+                    session,
+                    base_path=args.realm,
+                    entity_id=args.entity_id,
+                    source_id=args.source_id,
+                    config=control_config,
+                    connect=lambda group, mapping: control_axis_state.set_mapping(
+                        mapping if mapping is not None else ControlAxisMapping()
+                    ),
+                    guard=estop.guard,
+                    latched=lambda: estop.latched,
+                    log=logger,
+                )
+                control_axis_state.ownership = ownership
+                args._ownership = ownership
+                estop.may_reset = ownership.may_reset
             estop.serve()
             args._estop = estop
             control_axis_state.blocked = lambda: estop.latched
 
+            if ownership is not None:
+                ownership.serve()
+                control_axis_state.start_emitter()
+
             rpc_queryables = _setup_rpc_queryables(
-                session, args, mav, args.target_component, estop
+                session, args, mav, args.target_component, estop, ownership
             )
 
             # Recv runs on its own thread; the main thread polls the rate
@@ -4480,6 +4790,8 @@ def run(args: argparse.Namespace) -> int:
                     q.undeclare()
                 except Exception:  # noqa: BLE001
                     pass
+            if ownership is not None:
+                ownership.close()
             if estop is not None:
                 estop.close()
             shutdown.request()

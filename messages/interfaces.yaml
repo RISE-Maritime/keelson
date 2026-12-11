@@ -19,6 +19,7 @@
 
 alarm_ack/v1:                 keelson.interfaces.alarm_ack.AlarmAck
 configurable/v1:              keelson.interfaces.configurable.Configurable
+control_ownership/v1:         keelson.interfaces.control_ownership.ControlOwnership
 container_control/v1:         keelson.interfaces.container_control.ContainerControl
 emergency_stop/v1:            keelson.interfaces.emergency_stop.EmergencyStop
 mavlink_command/v1:           keelson.interfaces.mavlink_command.MavlinkCommand
