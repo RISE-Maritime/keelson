@@ -22,10 +22,6 @@ import commented_yaml as cy  # noqa: E402
 PROFILE_FIELDS = ("priority", "congestion_control", "reliability", "express")
 
 
-def md_escape(text: str) -> str:
-    return text.replace("|", "\\|").replace("\n", " ").strip()
-
-
 def main(args: argparse.Namespace) -> None:
     doc = yaml.safe_load(args.qos_yaml_path.read_text()) or {}
     profiles = doc.get("profiles") or {}
@@ -96,7 +92,7 @@ def main(args: argparse.Namespace) -> None:
                     [
                         f"`{event.key}`",
                         f"`{event.value}`",
-                        md_escape(event.inline),
+                        cy.table_cell(event.inline),
                     ]
                 )
     flush()

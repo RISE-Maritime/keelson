@@ -18,11 +18,6 @@ def proto_name_to_file_name(proto_name: str) -> str:
     return proto_name.replace(".", "_")
 
 
-def md_escape(text: str) -> str:
-    """A table cell may not contain a raw pipe or a newline."""
-    return text.replace("|", "\\|").replace("\n", " ").strip()
-
-
 def main(args: argparse.Namespace):
 
     # Read subject.yaml
@@ -103,7 +98,7 @@ def main(args: argparse.Namespace):
                     f'<a href="../payloads/{proto_file_name}.dot.svg"'
                     f' class="glightbox">{proto_name}</a>',
                     f"`{qos_subjects.get(event.key, qos_default)}`",
-                    md_escape(event.inline),
+                    cy.table_cell(event.inline),
                 ]
             )
     flush_rows()

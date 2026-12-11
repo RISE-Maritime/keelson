@@ -119,3 +119,21 @@ def test_indented_runs_are_fenced_not_reflowed(tmp_path):
     assert "  pc/disk/data   pc/net/eth0" in rendered
     assert rendered[0] == "Intro line."
     assert rendered[-1] == "After."
+
+
+@pytest.mark.parametrize(
+    "source, rendered",
+    [
+        ("Each <measurement>_setpoint", "Each &lt;measurement>_setpoint"),
+        ("joystick_* / dpad_* / lever", "joystick_\\* / dpad_\\* / lever"),
+        ("the *current* one", "the *current* one"),
+        ("`<id>/*` as code", "`<id>/*` as code"),
+    ],
+)
+def test_text_markdown_would_swallow_is_escaped(source, rendered):
+    assert cy.render_prose(source) == [rendered]
+    assert cy.table_cell(source) == rendered
+
+
+def test_code_blocks_are_not_escaped():
+    assert "  a/<id>/*" in cy.render_prose("Example:\n  a/<id>/*")

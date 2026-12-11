@@ -168,6 +168,23 @@ def check_against(
         )
 
 
+# Inline code, and `*emphasis*` the author meant.
+_MARKED_UP = re.compile(r"(`[^`]*`|(?<![\w*])\*\w(?:[^*\n]*\w)?\*(?!\w))")
+
+
+def escape(text: str) -> str:
+    """Escape what markdown would swallow: `<measurement>` is a placeholder and
+    `joystick_*` a wildcard, not an HTML tag and the start of emphasis."""
+    parts = _MARKED_UP.split(text)
+    parts[::2] = [p.replace("<", "&lt;").replace("*", "\\*") for p in parts[::2]]
+    return "".join(parts)
+
+
+def table_cell(text: str) -> str:
+    """A comment as a table cell, which may not hold a raw pipe or a newline."""
+    return escape(text).replace("|", "\\|").replace("\n", " ").strip()
+
+
 def render_prose(text: str) -> List[str]:
     """Turn one comment block into markdown lines.
 
@@ -191,7 +208,7 @@ def render_prose(text: str) -> List[str]:
                 run.pop()
             lines.extend(["```text", *run, "```"])
         else:
-            lines.extend(run)
+            lines.extend(escape("\n".join(run)).split("\n"))
         run.clear()
         mode = None
 
