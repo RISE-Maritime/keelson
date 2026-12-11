@@ -29,6 +29,17 @@ map from `keelson.caller_attachment()`; an invalid caller raises `ValueError`). 
 FileDescriptorSet + `interfaces.yaml`; generic clients (bridges, debug
 UIs) use this instead of importing per-interface stubs.
 
+### keelson/routes.py
+The §6 route choreography as pure, transport-neutral code (no zenoh import):
+- `construct_route_{edition,latest,change_event,signature,status,edit_authority,edit_request}_key()`, `parse_route_key()` — the edition store rides in the `source_id` position
+- `edition_conflict()` — the read-before-write guard (`next-exists`, `latest-moved`)
+- `bump_edition()` — the new edition, its `RouteChangeEvent`, and the three publications in §6.4 order
+- `edition_signing_input()` — the stored `Envelope.payload` bytes a signature is over (§6.3.1)
+- `merge_waypoint_defaults()` — `Route.waypoints.defaults` applied by field presence
+- `LeaseTracker` — lease expiry on the receiver's own clock (§6.5.1)
+
+The zenoh side is `scaffolding/routes.py`: `publish_edition_bump()`, `resolve_route_ref()`, `read_stored_edition()`, `EditionConflict`, `DanglingRouteRef`.
+
 ### keelson/qos.py
 Transport-neutral QoS profiles loaded from `qos.yaml`. **No `zenoh` import** —
 keeps the core SDK vendor-agnostic; the `zenoh.*` enum mapping lives in
@@ -59,6 +70,7 @@ Application scaffolding subpackage. Exports in `scaffolding/__init__.py`:
 | `queue_utils.py` | `check_queue_backpressure()` |
 | `exceptions.py` | `suppress_exception()` |
 | `logging.py` | `setup_logging()` |
+| `routes.py` | `publish_edition_bump()`, `resolve_route_ref()`, `read_stored_edition()`, `EditionConflict`, `DanglingRouteRef` (the zenoh side of `keelson.routes`) |
 | `configurable.py` | `make_configurable()` (serves `configurable/v1` via `serve_rpc`) |
 | `control_ownership.py` | `ControlOwnership` (executor side of `control_ownership/v1`: groups, owners, ranks, `gate()`, `may_reset()`, stale/reflex, state + event publishing), `load_control_config()`, `check_exact_mapping()`, `ControlConfig`, `ControlConfigError` |
 | `emergency_stop.py` | `EmergencyStopLatch` (executor side of `emergency_stop/v1`: latch, `guard()` for acts, `emergency_stop_state` publishing), `LatchMismatch` |

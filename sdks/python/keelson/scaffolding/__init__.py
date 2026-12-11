@@ -56,11 +56,20 @@ from .rpc import (
     serve_rpc,
 )
 from .signals import GracefulShutdown
+from .routes import (
+    DanglingRouteRef,
+    EditionConflict,
+    publish_edition_bump,
+    read_stored_edition,
+    resolve_route_ref,
+)
 
 __all__ = [
     "add_common_arguments",
     "check_queue_backpressure",
     "create_zenoh_config",
+    "DanglingRouteRef",
+    "EditionConflict",
     "declare_liveliness",
     "EmergencyStopLatch",
     "LatchMismatch",
@@ -81,9 +90,12 @@ __all__ = [
     "GracefulShutdown",
     "LivelinessMonitor",
     "PubsubSubjectLivelinessManager",
+    "publish_edition_bump",
     "make_configurable",
     "put",
+    "read_stored_edition",
     "reply_err",
+    "resolve_route_ref",
     "ReplyTracker",
     "RpcOp",
     "RpcServer",
