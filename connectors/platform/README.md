@@ -75,6 +75,29 @@ uv run connectors/platform/bin/platform-geometry2keelson.py \
 
 The configuration file must conform to the JSON schema defined in [`config-schema.json`](./config-schema.json).
 
+### Georeferencing a fixed installation
+
+`frame_transforms` describe a platform's internal geometry, but they are purely relative: on their own a transform tree is a local construction with no tie to the world. A `sensor_station` — a mast, tower or quayside rig surveyed against a site — closes that gap with `position`:
+
+```json
+"position": {
+  "frame_id": "storakrabban/base_link",
+  "latitude_deg": 58.264407,
+  "longitude_deg": 12.248259,
+  "accuracy_horizontal_m": 1.3
+}
+```
+
+`frame_id` names the frame whose origin sits at the reported latitude and longitude. It defaults to the root of `frame_transforms` when the tree has exactly one, and to the entity ID otherwise. The connector warns at startup and after `set_config` when a non-empty tree contains no matching frame or when a vessel has a static `position`. See the [sensor station example](./example-config-sensor-station.json).
+
+Set `position.heading_deg` to the surveyed clockwise bearing of that frame's forward axis from true north. Use a value in `[0, 360)`, where `0` is true north. The connector publishes the heading on `heading_true_north_deg` with the same source ID and timestamp as `location_fix`. Together they anchor and orient the frame about the vertical axis. Without a heading, the survey leaves that orientation unknown.
+
+`accuracy_horizontal_m` is horizontal accuracy in metres. The connector publishes it on its own subject and uses it to populate the approximate position covariance.
+
+Omit `position` for a `vessel`: a moving platform's position belongs on the same subject from its GNSS receiver, and a static value here would silently contradict it.
+
+There is no latched delivery in keelson — the position is republished every `--interval` like everything else here, so a late subscriber waits at most one interval.
+
 ## Platform / Local Coordinate system
 
 The local coordinate system follows standard maritime and naval architecture conventions, which differ from some common open-source, ISO standard or robotics systems (such as ROS or ISO 8855). This choice ensures consistency with established shipbuilding and marine engineering practices.
@@ -117,6 +140,16 @@ The local coordinate system follows standard maritime and naval architecture con
        ├─ x: number (forward, meters)
        ├─ y: number (starboard, meters)
        └─ z: number (down, meters)
+
+  position: object (optional)
+    └─ Surveyed WGS84 position of a fixed installation (see "Georeferencing a fixed installation")
+       ├─ frame_id: string (optional; default: the frame_transforms root, else the entity id)
+       ├─ latitude_deg: number (required)
+       ├─ longitude_deg: number (required)
+       ├─ altitude_m: number (optional)
+       ├─ heading_deg: number (optional, clockwise degrees from true north)
+       ├─ accuracy_horizontal_m: number (optional)
+       └─ accuracy_vertical_m: number (optional, one sigma)
 
   frame_transforms: array (optional)
     └─ Array of coordinate frame transformations
@@ -176,6 +209,10 @@ Configuration changes applied via `set_config` take effect on the next publish i
 | `mmsi_number` | `TimestampedInt` | MMSI number (if configured) |
 | `imo_number` | `TimestampedInt` | IMO number (if configured) |
 | `call_sign` | `TimestampedString` | Radio call sign (if configured) |
+| `location_fix` | `foxglove.LocationFix` | Surveyed position of a fixed installation (if `position` is configured) |
+| `heading_true_north_deg` | `TimestampedFloat` | Surveyed true heading of the frame named by the position fix (if configured) |
+| `location_fix_accuracy_horizontal_m` | `TimestampedFloat` | Horizontal accuracy in metres (if configured) |
+| `location_fix_accuracy_vertical_m` | `TimestampedFloat` | Vertical one-sigma accuracy (if configured) |
 | `configuration_json` | `TimestampedString` | Full configuration JSON, published on startup and after `set_config` |
 
 ### Draught and under-keel clearance
