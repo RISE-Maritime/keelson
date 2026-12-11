@@ -8,6 +8,7 @@ No Zenoh, no I/O.
 import math
 
 import pytest
+from pymavlink import mavutil
 from pymavlink.dialects.v20 import ardupilotmega as m
 
 from conftest import mavlink2keelson as mk
@@ -773,6 +774,10 @@ class TestMapVibration:
 
 
 class TestMapMissionCurrent:
+    @pytest.fixture(autouse=True)
+    def _no_known_autopilots(self, monkeypatch):
+        monkeypatch.setattr(mk, "_AUTOPILOT_BY_COMPONENT", {})
+
     def test_no_cached_mission_yields_nothing(self):
         mk._set_cached_mission(None)
         out = list(mk.map_mission_current(m.MAVLink_mission_current_message(seq=1), TS))
@@ -807,16 +812,16 @@ class TestMapMissionCurrent:
         msg = m.MAVLink_mission_current_message(seq=0, total=5)
         assert list(mk.map_mission_current(msg, TS)) == []
 
-    @pytest.fixture
-    def autopilot_convention(self):
-        yield mk._set_home_is_mission_item_0
-        mk._set_home_is_mission_item_0(None)
+    @staticmethod
+    def _autopilot(monkeypatch, autopilot):
+        component = mk._component_of(m.MAVLink_mission_current_message(seq=0))
+        monkeypatch.setattr(mk, "_AUTOPILOT_BY_COMPONENT", {component: autopilot})
 
-    def test_ardupilot_total_excludes_the_home_item(self, autopilot_convention):
+    def test_ardupilot_total_excludes_the_home_item(self, monkeypatch):
         # SITL: a 4-item upload (home + 3) streams MISSION_CURRENT total=3.
         # Comparing that to the cache length made every ArduPilot mission look
         # stale, so current_mission_item never reached the bus (#177).
-        autopilot_convention(True)
+        self._autopilot(monkeypatch, m.MAV_AUTOPILOT_ARDUPILOTMEGA)
         mk._set_cached_mission(_make_mission(4))
         out = list(
             mk.map_mission_current(
@@ -830,8 +835,8 @@ class TestMapMissionCurrent:
         stale = m.MAVLink_mission_current_message(seq=2, total=4)
         assert list(mk.map_mission_current(stale, TS)) == []
 
-    def test_px4_total_counts_every_item(self, autopilot_convention):
-        autopilot_convention(False)
+    def test_px4_total_counts_every_item(self, monkeypatch):
+        self._autopilot(monkeypatch, m.MAV_AUTOPILOT_PX4)
         mk._set_cached_mission(_make_mission(3))
         assert (
             len(
@@ -852,8 +857,7 @@ class TestMapMissionCurrent:
             == []
         )
 
-    def test_unknown_autopilot_accepts_either_convention(self, autopilot_convention):
-        autopilot_convention(None)
+    def test_unknown_autopilot_accepts_either_convention(self):
         mk._set_cached_mission(_make_mission(4))
         for total in (3, 4):
             msg = m.MAVLink_mission_current_message(seq=1, total=total)
@@ -872,6 +876,24 @@ class TestMapMissionCurrent:
 
 
 class TestMapNavControllerOutput:
+    @pytest.fixture(autouse=True)
+    def _ardupilot_in_auto(self, monkeypatch):
+        monkeypatch.setattr(mk, "_AUTOPILOT_BY_COMPONENT", {})
+        monkeypatch.setattr(mk, "_MODE_BY_COMPONENT", {})
+        self._hear(m.MAV_AUTOPILOT_ARDUPILOTMEGA, mode="AUTO")
+
+    def _hear(self, autopilot, mode="AUTO"):
+        modes = mavutil.mode_mapping_byname(m.MAV_TYPE_GROUND_ROVER)
+        heartbeat = m.MAVLink_heartbeat_message(
+            type=m.MAV_TYPE_GROUND_ROVER,
+            autopilot=autopilot,
+            base_mode=m.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+            custom_mode=modes[mode],
+            system_status=m.MAV_STATE_ACTIVE,
+            mavlink_version=3,
+        )
+        list(mk.map_heartbeat(heartbeat, TS))
+
     def _build(self, xtrack_error=0.0, wp_dist=100, target_bearing=90, nav_bearing=45):
         return m.MAVLink_nav_controller_output_message(
             nav_roll=0.0,
@@ -918,6 +940,33 @@ class TestMapNavControllerOutput:
     def test_bearing_is_normalised_to_0_360(self, raw, expected):
         out = self._out(target_bearing=raw)
         assert out["waypoint_bearing_north_deg"].value == expected
+
+    def test_all_three_zero_means_no_waypoint_and_publishes_nothing(self):
+        # SITL: GUIDED with no target set, or steering by heading.
+        assert self._out(xtrack_error=0.0, wp_dist=0, target_bearing=0) == {}
+
+    @pytest.mark.parametrize(
+        "field", [{"xtrack_error": 0.1}, {"wp_dist": 1}, {"target_bearing": 1}]
+    )
+    def test_one_value_other_than_zero_is_a_reading(self, field):
+        zeros = {"xtrack_error": 0.0, "wp_dist": 0, "target_bearing": 0}
+        assert len(self._out(**{**zeros, **field})) == 3
+
+    def test_circle_publishes_nothing_and_leaving_it_resumes(self):
+        # SITL: in CIRCLE, xtrack_error is never negative, and wp_dist and
+        # target_bearing are to the centre.
+        self._hear(m.MAV_AUTOPILOT_ARDUPILOTMEGA, mode="CIRCLE")
+        assert self._out(xtrack_error=5.0) == {}
+        self._hear(m.MAV_AUTOPILOT_ARDUPILOTMEGA, mode="GUIDED")
+        assert len(self._out(xtrack_error=5.0)) == 3
+
+    def test_other_autopilots_publish_nothing(self):
+        self._hear(m.MAV_AUTOPILOT_PX4)
+        assert self._out(xtrack_error=5.0) == {}
+
+    def test_publishes_nothing_until_the_autopilot_is_known(self, monkeypatch):
+        monkeypatch.setattr(mk, "_AUTOPILOT_BY_COMPONENT", {})
+        assert self._out(xtrack_error=5.0) == {}
 
     def test_is_dispatched_and_its_subjects_are_declared(self):
         assert (

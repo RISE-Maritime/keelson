@@ -63,7 +63,6 @@ from keelson.interfaces.VehicleControl_pb2 import (
     ControlAxisMapping,
 )
 from keelson.interfaces.ErrorResponse_pb2 import ErrorResponse
-from keelson import uncover
 
 
 def _frame_with_ts(frame: bytes, ts_us: int) -> bytes:
@@ -2256,7 +2255,7 @@ def test_sitl_nav_controller_output_reports_progress(
     value. ArduPilot's own xtrack_error is +port, and a flipped sign on a track
     display is the dangerous failure. Also: waypoint_distance_m falls along the
     leg, the bearing reads east, and current_mission_item arrives at all (it is
-    how the leg is known -- see _HOME_IS_MISSION_ITEM_0)."""
+    how the leg is known -- see _expected_mission_totals)."""
     from keelson.interfaces.MavlinkCommand_pb2 import (
         SetMessageIntervalRequest,
         SetMessageIntervalResponse,

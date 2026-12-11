@@ -185,7 +185,7 @@ the autopilot supplies the underlying state:
   with the cache — e.g. after another GCS changed the mission behind the
   connector's back. `total` excludes a home item the autopilot keeps in the
   mission, so on ArduPilot (home at item 0) it is the cached length minus one;
-  the connector reads which convention applies from the boot `HEARTBEAT`. A `download_mission` call refreshes the cache and resumes
+  the connector reads which convention applies from the autopilot's `HEARTBEAT`. A `download_mission` call refreshes the cache and resumes
   publication. `MISSION_CURRENT` streams in ArduPilot's default
   `EXTENDED_STATUS` set, so no extra `set_message_interval` is needed.
 - **`cross_track_distance_m`, `waypoint_distance_m`,
@@ -198,11 +198,17 @@ the autopilot supplies the underlying state:
   - **Sign.** `cross_track_distance_m` is **+starboard / −port**, keelson's
     convention. ArduPilot's `xtrack_error` is the opposite (+port), measured in
     SITL on a deliberate overshoot, so the connector negates it.
-  - **Only while navigating.** ArduPilot sends `NAV_CONTROLLER_OUTPUT` in its
-    navigating modes (AUTO, GUIDED to a position, RTL…) and not at all in
-    HOLD or MANUAL — not even when requested with `set_message_interval`. In
-    AUTO it streams with nobody asking. Silence on these subjects means "not
-    navigating", not a fault.
+  - **ArduPilot only.** The sign on PX4 has not been checked.
+  - **Only with a waypoint.** ArduPilot streams the message in its navigating
+    modes and sends nothing in HOLD or MANUAL. With no waypoint (GUIDED before
+    a target is set, or steering by heading) it sends all three values as
+    zero, which is not published. Silence on these subjects therefore means
+    "no waypoint", not a fault.
+  - **Not in CIRCLE**, where the values describe the circle instead: an
+    unsigned distance to it, and the distance and bearing to its centre. A
+    *mission* step that loiters for a number of turns does the same in AUTO
+    and **is** published: ignore the three subjects during such a step.
+  - In LOITER the distance is to the hold point and the cross-track is 0.
   - `nav_bearing` is deliberately not published: it is the heading the
     controller commands, not a bearing to the waypoint.
 - **`fence_enabled`** — whether the geofence is **currently being enforced**,

@@ -471,9 +471,19 @@ _MAV_STATE_TO_VEHICLE_STATE = {
 # different firmware. Written and read only on the recv thread, by dispatch().
 _AUTOPILOT_BY_COMPONENT: dict[Tuple[int, int], int] = {}
 
+# The flight mode each autopilot component reports, kept the same way.
+_MODE_BY_COMPONENT: dict[Tuple[int, int], str] = {}
+
 
 def _component_of(msg) -> Tuple[int, int]:
     return msg.get_srcSystem(), msg.get_srcComponent()
+
+
+def _is_ardupilot(msg) -> bool:
+    return (
+        _AUTOPILOT_BY_COMPONENT.get(_component_of(msg))
+        == mavlink_dialect.MAV_AUTOPILOT_ARDUPILOTMEGA
+    )
 
 
 def map_heartbeat(msg, ts: int) -> Mapping:
@@ -490,6 +500,7 @@ def map_heartbeat(msg, ts: int) -> Mapping:
         return
     _AUTOPILOT_BY_COMPONENT[_component_of(msg)] = msg.autopilot
     mode_name = mavutil.mode_string_v10(msg)
+    _MODE_BY_COMPONENT[_component_of(msg)] = mode_name
     armed = bool(msg.base_mode & mavlink_dialect.MAV_MODE_FLAG_SAFETY_ARMED)
     state = _MAV_STATE_TO_VEHICLE_STATE.get(
         msg.system_status, VehicleState.STATE_UNKNOWN
@@ -712,10 +723,7 @@ def map_vibration(msg, ts: int) -> Mapping:
     # "not to mavlink spec" (its VIBRATION.hpp): x and y are gyro metrics, so
     # they are not a body-axis acceleration vector. Until the component's
     # HEARTBEAT says which firmware it is, they are not published either.
-    if (
-        _AUTOPILOT_BY_COMPONENT.get(_component_of(msg))
-        == mavlink_dialect.MAV_AUTOPILOT_ARDUPILOTMEGA
-    ):
+    if _is_ardupilot(msg):
         yield "vibration_mpss", "", enclose_from_decomposed_vector(
             x=msg.vibration_x,
             y=msg.vibration_y,
@@ -821,30 +829,20 @@ def map_position_target_global_int(msg, ts: int) -> Mapping:
 _MISSION_CACHE_LOCK = threading.Lock()
 _CACHED_MISSION: Optional[Mission] = None
 
-# Whether the autopilot keeps its home location as mission item 0. ArduPilot
-# does, and MAVLink's MISSION_CURRENT.total EXCLUDES such a home item, so with
-# the wire-view cache (home included) ArduPilot reports total = len(cache) - 1:
-# in SITL a 4-item upload (home + 3 waypoints) downloads as 4 and streams
-# total=3. Comparing total against len(cache) made every ArduPilot mission look
-# stale, so current_mission_item was never published (keelson #177). PX4 keeps
-# home outside the mission, so total = len(cache). Set from the boot HEARTBEAT;
-# None (no live autopilot, e.g. tlog replay) accepts either convention.
-_HOME_IS_MISSION_ITEM_0: Optional[bool] = None
 
-
-def _set_home_is_mission_item_0(value: Optional[bool]) -> None:
-    global _HOME_IS_MISSION_ITEM_0
-    _HOME_IS_MISSION_ITEM_0 = value
-
-
-def _expected_mission_totals(n_items: int) -> set:
+def _expected_mission_totals(msg, n_items: int) -> set:
     """The MISSION_CURRENT.total values consistent with a cached mission of
-    ``n_items`` wire items."""
-    if _HOME_IS_MISSION_ITEM_0 is True:
-        return {n_items - 1}
-    if _HOME_IS_MISSION_ITEM_0 is False:
-        return {n_items}
-    return {n_items, n_items - 1}
+    ``n_items`` wire items.
+
+    ArduPilot keeps its home location as mission item 0, and `total` excludes
+    it: in SITL a 4-item upload (home + 3 waypoints) downloads as 4 and streams
+    total=3 (keelson #177). PX4 keeps home outside the mission, so `total`
+    counts every item. Until the component's HEARTBEAT says which firmware it
+    is, either is accepted.
+    """
+    if _component_of(msg) not in _AUTOPILOT_BY_COMPONENT:
+        return {n_items, n_items - 1}
+    return {n_items - 1} if _is_ardupilot(msg) else {n_items}
 
 
 def _set_cached_mission(mission: Optional[Mission]) -> None:
@@ -859,7 +857,7 @@ def map_mission_current(msg, ts: int) -> Mapping:
     if mission is None or not mission.items:
         return
     total = getattr(msg, "total", 0)
-    if total and total not in _expected_mission_totals(len(mission.items)):
+    if total and total not in _expected_mission_totals(msg, len(mission.items)):
         logger.debug(
             "MISSION_CURRENT total=%d disagrees with cached mission length %d "
             "— cache stale, skipping current_mission_item",
@@ -895,11 +893,22 @@ ARDUPILOT_XTRACK_SIGN_TO_STARBOARD = -1.0
 def map_nav_controller_output(msg, ts: int) -> Mapping:
     # The autopilot's own view of mission progress: the authoritative versions of
     # values a consumer would otherwise recompute from position and the route.
-    # ArduPilot sends this only while it is navigating (AUTO, GUIDED to a
-    # position, RTL, ...): SITL showed none in HOLD or MANUAL, even when
-    # requested with set_message_interval, and a steady stream in AUTO with
-    # nobody asking. Its absence therefore means "not navigating", not a fault.
+    # ArduPilot sends none in HOLD or MANUAL, even when requested with
+    # set_message_interval, and a steady stream in AUTO with nobody asking.
     #
+    # ArduPilot only: PX4 sends the message too, but the sign of its
+    # xtrack_error has not been checked.
+    if not _is_ardupilot(msg):
+        return
+    # ArduPilot's way of saying "no waypoint", e.g. in GUIDED before a target is
+    # set, or steering by heading (measured in SITL). Published as is, it would
+    # read as "on the track, at the waypoint".
+    if msg.xtrack_error == msg.wp_dist == msg.target_bearing == 0:
+        return
+    # In CIRCLE, xtrack_error is the unsigned distance to the circle, and the
+    # distance and bearing are to its centre, where the vessel never goes.
+    if _MODE_BY_COMPONENT.get(_component_of(msg)) == "CIRCLE":
+        return
     # `nav_bearing` is deliberately NOT published: it is the heading the
     # controller is commanding, not a bearing to the waypoint, and it is not
     # what a track display wants. `alt_error`, `aspd_error` and the roll/pitch
@@ -4726,9 +4735,6 @@ def run(args: argparse.Namespace) -> int:
             # lack flight termination). MAV_TYPE is fixed for a connection,
             # so capturing it once from the boot HEARTBEAT is sufficient.
             args._vehicle_type = int(boot_hb.type)
-            _set_home_is_mission_item_0(
-                boot_hb.autopilot == mavlink_dialect.MAV_AUTOPILOT_ARDUPILOTMEGA
-            )
             logger.info(
                 "Vehicle identified from HEARTBEAT: MAV_TYPE=%d, autopilot=%d",
                 boot_hb.type,
