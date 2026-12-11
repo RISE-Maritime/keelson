@@ -172,6 +172,9 @@ subjects:
   vehicle_armed: elevated
   vehicle_state: elevated
   fence_enabled: elevated
+  emergency_stop_state: elevated
+  control_ownership: elevated
+  control_ownership_event: elevated
   alarm: elevated
   # Safety-critical situational data: collision-avoidance metrics and alerts.
   target_cpa_m: elevated

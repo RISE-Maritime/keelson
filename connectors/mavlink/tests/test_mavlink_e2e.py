@@ -29,7 +29,7 @@ from mcap.reader import make_reader
 from pymavlink import mavutil
 from pymavlink.dialects.v20 import ardupilotmega as m
 
-from keelson import construct_pubsub_key, construct_rpc_key, enclose
+from keelson import construct_pubsub_key, construct_rpc_key, enclose, uncover
 from keelson.payloads.Primitives_pb2 import (
     TimestampedBool,
     TimestampedFloat,
@@ -221,7 +221,7 @@ def _expected_channels() -> set[str]:
         "yaw_deg",
         "speed_over_ground_knots",
         "climb_rate_mps",
-        "autopilot_throttle_pct",
+        "engine_throttle_pct_setpoint",
         "battery_voltage_v",
         "battery_current_a",
         "battery_state_of_charge_pct",
@@ -479,7 +479,7 @@ def _expected_sitl_channels() -> set[str]:
         # VFR_HUD
         "speed_over_ground_knots",
         "climb_rate_mps",
-        "autopilot_throttle_pct",
+        "engine_throttle_pct_setpoint",
         # GLOBAL_POSITION_INT
         "location_fix",
         "altitude_above_msl_m",
@@ -1071,15 +1071,14 @@ def _wait_for_connector_ready(
 def _rpc_call(session, key: str, request_bytes: bytes, timeout: float = 15.0):
     """Issue a Zenoh query against an RPC queryable and return the (single)
     reply's raw payload bytes, or raise on timeout / error reply."""
+    # Telemetry flows before the RPCs are served, and a query nobody matches
+    # ends at once without a reply: ask again until one is received.
+    deadline = time.monotonic() + timeout
     replies = []
-
-    def _on_reply(reply):
-        replies.append(reply)
-
-    session.get(key, _on_reply, payload=request_bytes)
-    deadline = time.time() + timeout
-    while time.time() < deadline and not replies:
-        time.sleep(0.05)
+    while not replies and (remaining := deadline - time.monotonic()) > 0:
+        replies = list(session.get(key, payload=request_bytes, timeout=remaining))
+        if not replies:
+            time.sleep(0.2)
     if not replies:
         raise TimeoutError(f"RPC {key} did not reply within {timeout}s")
     reply = replies[0]
@@ -1101,6 +1100,7 @@ def _start_sitl_connector(
     zenoh_endpoints,
     port: int,
     listen_endpoint: str | None = None,
+    extra_args: list | None = None,
 ):
     """Start mavlink2keelson against the given SITL port and return the process.
     Mirrors test_sitl_manual_control_drives_vehicle setup, minus the boot-time
@@ -1127,6 +1127,7 @@ def _start_sitl_connector(
     ]
     if listen_endpoint:
         args.extend(["--listen", listen_endpoint])
+    args.extend(extra_args or [])
     proc = connector_process_factory("mavlink", "mavlink2keelson", args)
     proc.start()
     # Wait for evidence the connector is actually publishing telemetry —
@@ -1805,6 +1806,8 @@ def test_sitl_concurrent_arm_disarm_no_timeouts(
                     resp = ArmResponse()
                     resp.ParseFromString(resp_bytes)
                     results.append(resp.result)
+                    # Long enough in all to span a few 1 Hz heartbeats.
+                    time.sleep(0.05)
                 elapsed = time.time() - t0
 
                 armed_sub.undeclare()
@@ -2527,5 +2530,348 @@ def test_sitl_set_cruise_speed_round_trips(
                     f"raw_autopilot_result={resp.raw_autopilot_result} — "
                     "ArduPilot didn't return a MAV_RESULT"
                 )
+        finally:
+            mav_proc.stop()
+
+
+@pytest.mark.e2e
+@sitl_required
+def test_sitl_emergency_stop_latches_and_reset_clears(
+    connector_process_factory, temp_dir, zenoh_endpoints
+):
+    """emergency_stop/v1 end to end: arm, stop on a wildcard responder,
+    the rover disarms and arm is refused while latched; reset with the
+    latched request_id and arm works again."""
+    from keelson.interfaces.EmergencyStop_pb2 import ResetRequest, StopRequest
+    from keelson.payloads.EmergencyStopState_pb2 import EmergencyStopState
+
+    sitl_dir = temp_dir / "sitl"
+    sitl_dir.mkdir()
+    extra_params = temp_dir / "test_overrides.parm"
+    extra_params.write_text(
+        "ARMING_CHECK 0\n"
+        "DISARM_DELAY 0\n"
+        "FS_GCS_ENABLE 0\n"
+        "FS_THR_ENABLE 0\n"
+        "SYSID_MYGCS 254\n"
+    )
+    instance = _free_sitl_instance()
+
+    def _arm(session):
+        key = construct_rpc_key(
+            "test", "drone-1", "vehicle_lifecycle", "v1", "arm", "mav/0"
+        )
+        resp = ArmResponse()
+        resp.ParseFromString(
+            _rpc_call(session, key, ArmRequest(arm=True).SerializeToString())
+        )
+        return resp
+
+    def _stop_all(session, procedure, request):
+        replies = list(
+            session.get(
+                f"test/@v0/drone-1/@rpc/emergency_stop/v1/{procedure}/**",
+                payload=request.SerializeToString(),
+                target=zenoh.QueryTarget.ALL,
+                consolidation=zenoh.ConsolidationMode.NONE,
+                timeout=5.0,
+            )
+        )
+        states = []
+        for reply in replies:
+            assert reply.ok is not None
+            state = EmergencyStopState()
+            state.ParseFromString(bytes(reply.ok.payload.to_bytes()))
+            states.append(state)
+        return states
+
+    with _sitl_rover(sitl_dir, instance, extra_param_file=extra_params) as port:
+        mav_proc = _start_sitl_connector(
+            connector_process_factory,
+            zenoh_endpoints,
+            port,
+            listen_endpoint=zenoh_endpoints["listen"],
+        )
+        try:
+            with _open_test_zenoh_session(zenoh_endpoints) as session:
+                armed = []
+                sub = session.declare_subscriber(
+                    construct_pubsub_key("test", "drone-1", "vehicle_armed", "mav/0"),
+                    lambda s: armed.append(
+                        TimestampedBool.FromString(
+                            uncover(s.payload.to_bytes())[2]
+                        ).value
+                    ),
+                )
+                _wait_for_connector_ready(zenoh_endpoints, mav_proc)
+
+                from keelson.interfaces.VehicleCommon_pb2 import CommandResult as _CR
+
+                assert _arm(session).result == _CR.COMMAND_RESULT_ACCEPTED
+                time.sleep(2)
+                assert armed and armed[-1] is True
+
+                states = _stop_all(session, "stop", StopRequest(request_id="s-1"))
+                assert [s.state for s in states] == [EmergencyStopState.STATE_LATCHED]
+                time.sleep(2)
+                assert armed[-1] is False
+
+                with pytest.raises(RuntimeError, match="emergency stop latched"):
+                    _arm(session)
+
+                states = _stop_all(session, "reset", ResetRequest(request_id="s-1"))
+                assert [s.state for s in states] == [EmergencyStopState.STATE_CLEAR]
+                assert _arm(session).result == _CR.COMMAND_RESULT_ACCEPTED
+                sub.undeclare()
+        finally:
+            mav_proc.stop()
+
+
+@pytest.mark.e2e
+@sitl_required
+def test_sitl_stopped_mission_does_not_resume_on_rearm(
+    connector_process_factory, temp_dir, zenoh_endpoints
+):
+    """A mission driving in AUTO is ended by a stop: after reset and
+    re-arming the vehicle stays put, in HOLD (spec §1 rule 8)."""
+    from keelson.interfaces.EmergencyStop_pb2 import ResetRequest, StopRequest
+    from keelson.interfaces.VehicleCommon_pb2 import CommandResult as _CR
+    from keelson.interfaces.VehicleMission_pb2 import MissionUploadResponse
+    from keelson.payloads.Coordinate_pb2 import Coordinate
+    from keelson.payloads.EmergencyStopState_pb2 import EmergencyStopState
+    from keelson.payloads.Mission_pb2 import MissionItem, MissionWaypoint
+
+    sitl_dir = temp_dir / "sitl"
+    sitl_dir.mkdir()
+    extra_params = _arm_extra_params(temp_dir)
+    instance = _free_sitl_instance()
+
+    # Far enough away that the mission cannot complete during the test.
+    mission = Mission(
+        items=[
+            MissionItem(
+                autocontinue=True,
+                waypoint=MissionWaypoint(
+                    position=Coordinate(latitude_deg=lat, longitude_deg=149.1652),
+                    altitude_m=0.0,
+                ),
+            )
+            for lat in (-35.3733, -35.3833)
+        ]
+    )
+
+    with _sitl_rover(sitl_dir, instance, extra_param_file=extra_params) as port:
+        mav_proc = _start_sitl_connector(
+            connector_process_factory,
+            zenoh_endpoints,
+            port,
+            listen_endpoint=zenoh_endpoints["listen"],
+        )
+        try:
+            with _open_test_zenoh_session(zenoh_endpoints) as session:
+
+                def call(interface, procedure, request, response_type):
+                    key = construct_rpc_key(
+                        "test", "drone-1", interface, "v1", procedure, "mav/0"
+                    )
+                    return response_type.FromString(
+                        _rpc_call(
+                            session, key, request.SerializeToString(), timeout=35.0
+                        )
+                    )
+
+                def arm():
+                    resp = call(
+                        "vehicle_lifecycle", "arm", ArmRequest(arm=True), ArmResponse
+                    )
+                    assert resp.result == _CR.COMMAND_RESULT_ACCEPTED, resp.detail
+
+                def latest(subject, message_type):
+                    values = []
+                    sub = session.declare_subscriber(
+                        construct_pubsub_key("test", "drone-1", subject, "mav/0"),
+                        lambda s: values.append(
+                            message_type.FromString(
+                                uncover(s.payload.to_bytes())[2]
+                            ).value
+                        ),
+                    )
+                    return values, sub
+
+                speeds, speed_sub = latest("speed_over_ground_knots", TimestampedFloat)
+                modes, mode_sub = latest("vehicle_mode", TimestampedString)
+
+                resp = call(
+                    "vehicle_mission", "upload_mission", mission, MissionUploadResponse
+                )
+                assert resp.result == _CR.COMMAND_RESULT_ACCEPTED, resp.detail
+
+                # Until SITL has a position estimate AUTO does not drive and
+                # may drop to HOLD, so ask again until it drives.
+                arm()
+                deadline = time.monotonic() + 90
+                while not speeds or speeds[-1] < 3.0:
+                    assert time.monotonic() < deadline, "the mission never drove"
+                    if not modes or modes[-1].upper() != "AUTO":
+                        call(
+                            "vehicle_lifecycle",
+                            "set_mode",
+                            SetModeRequest(mode="AUTO"),
+                            SetModeResponse,
+                        )
+                    time.sleep(1)
+
+                call(
+                    "emergency_stop",
+                    "stop",
+                    StopRequest(request_id="s-1"),
+                    EmergencyStopState,
+                )
+                deadline = time.monotonic() + 30
+                while speeds[-1] > 0.5:
+                    assert time.monotonic() < deadline, "the stop did not stop it"
+                    time.sleep(0.2)
+
+                call(
+                    "emergency_stop",
+                    "reset",
+                    ResetRequest(request_id="s-1"),
+                    EmergencyStopState,
+                )
+                arm()
+                before = len(speeds)
+                time.sleep(8)
+                assert len(speeds) > before, "no speed published after re-arming"
+                assert max(speeds[before:]) < 1.0, "the mission resumed"
+                assert modes[-1].upper() == "HOLD"
+                speed_sub.undeclare()
+                mode_sub.undeclare()
+        finally:
+            mav_proc.stop()
+
+
+# ---------------------------------------------------------------------------
+# Control ownership (--control-config)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.e2e
+@sitl_required
+def test_sitl_control_ownership_gates_the_mapping(
+    connector_process_factory, temp_dir, zenoh_endpoints
+):
+    """With --control-config only the owner may set the mapping: a caller
+    without control is refused, requesting control installs its mapping in
+    the same step, and the state is published."""
+    import keelson
+    from keelson.interfaces import RpcError, invoke_procedure
+    from keelson.interfaces.ControlOwnership_pb2 import RequestControl
+    from keelson.payloads.ControlOwnershipState_pb2 import ControlOwnershipState
+
+    control = temp_dir / "control.yaml"
+    control.write_text(
+        "control:\n"
+        "  ranks: [drone-1/bridge, roc-gbg]\n"
+        "  may_reset: [drone-1/bridge]\n"
+        "  groups:\n"
+        "    motion:\n"
+        "      axes:\n"
+        "        steering: {on_stale: neutral, stale_after_s: 0.5}\n"
+        "        throttle: {on_stale: neutral, stale_after_s: 0.5}\n"
+        "      procedures: [vehicle_control/v1/set_control_mapping]\n"
+        "      fallback: {after_s: 2.0, owner: none}\n"
+    )
+    sitl_dir = temp_dir / "sitl"
+    sitl_dir.mkdir()
+    extra_params = temp_dir / "test_overrides.parm"
+    extra_params.write_text("SYSID_MYGCS 254\n")
+    instance = _free_sitl_instance()
+    roc1 = keelson.caller_attachment("roc-gbg", "console/1", "anna")
+    roc2 = keelson.caller_attachment("roc-gbg", "console/2", "bo")
+    mapping = ControlAxisMapping(
+        axes={
+            "steering": ControlAxis(subject="joystick_x_pct", source_id="gcs/1"),
+            "throttle": ControlAxis(subject="joystick_y_pct", source_id="gcs/1"),
+        }
+    )
+
+    def call(session, interface, procedure, request, attachment):
+        return invoke_procedure(
+            session,
+            "test",
+            "drone-1",
+            interface,
+            "v1",
+            procedure,
+            "mav/0",
+            request=request,
+            timeout=10.0,
+            attachment=attachment,
+        )
+
+    with _sitl_rover(sitl_dir, instance, extra_param_file=extra_params) as port:
+        mav_proc = _start_sitl_connector(
+            connector_process_factory,
+            zenoh_endpoints,
+            port,
+            listen_endpoint=zenoh_endpoints["listen"],
+            extra_args=["--control-config", str(control)],
+        )
+        try:
+            with _open_test_zenoh_session(zenoh_endpoints) as session:
+                states = []
+                sub = session.declare_subscriber(
+                    "test/@v0/drone-1/pubsub/control_ownership/mav/0/motion",
+                    lambda sample: states.append(
+                        ControlOwnershipState.FromString(
+                            keelson.uncover(bytes(sample.payload.to_bytes()))[2]
+                        )
+                    ),
+                )
+                # The RPCs are served shortly after telemetry starts flowing.
+                deadline = time.monotonic() + 20
+                while True:
+                    try:
+                        call(
+                            session,
+                            "vehicle_control",
+                            "set_control_mapping",
+                            mapping,
+                            roc1,
+                        )
+                    except TimeoutError:
+                        assert time.monotonic() < deadline, "RPCs never served"
+                        continue
+                    except RpcError as exc:
+                        assert exc.code_name == "PERMISSION_DENIED"
+                        break
+                    pytest.fail("a caller without control set the mapping")
+
+                state = call(
+                    session,
+                    "control_ownership",
+                    "request",
+                    RequestControl(request_id="r1", group="motion", mapping=mapping),
+                    roc1,
+                )
+                assert state.owner.caller == "roc-gbg/console/1"
+                assert {a.name: a.source_key for a in state.axes}["steering"].endswith(
+                    "joystick_x_pct/gcs/1"
+                )
+
+                with pytest.raises(RpcError) as refused:
+                    call(
+                        session, "vehicle_control", "set_control_mapping", mapping, roc2
+                    )
+                assert refused.value.code_name == "PERMISSION_DENIED"
+                call(session, "vehicle_control", "set_control_mapping", mapping, roc1)
+
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and not any(
+                    s.owner.caller == "roc-gbg/console/1" for s in states
+                ):
+                    time.sleep(0.2)
+                sub.undeclare()
+                assert any(s.owner.caller == "roc-gbg/console/1" for s in states)
         finally:
             mav_proc.stop()
