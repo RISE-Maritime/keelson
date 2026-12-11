@@ -12,28 +12,33 @@ raw_rtcm_v3:                            keelson.TimestampedBytes
 configuration_json:                     keelson.TimestampedString
 log_message:                            foxglove.Log
 
+### Sensor and network status ###
 sensor_status:                          keelson.SensorStatus
 network_status:                         keelson.NetworkStatus
 # A network link over time, published by network_manager every round, answered
 # or not: a link that drops completely reads as loss rising to 100 %, live,
 # never as silence. `period` is the span actually covered (short of the window
 # until it has filled); `timestamp` is its end.
+#
 # network_ping_loss_pct: share of the rounds in `period` that no responder under
-#   the peer replied to; an error is a reply. Per peer, one ping being one round:
-#   source_id {producer}/{peer}.
+# the peer replied to; an error is a reply. Per peer, one ping being one round:
+# source_id {producer}/{peer}.
+#
 # network_round_trip_time_jitter_ms: mean |delta RTT| between consecutive answers
-#   from one responder. network_round_trip_time_p95_ms: 95th-percentile RTT of
-#   that responder's answers, nearest rank. Per link:
-#   source_id {producer}/{peer}/{responder source_id} (protocol-specification.md
-#   §2.1.2). Published while the link has two answers in the window, else nothing;
-#   `period` is that link's own span. Below 20 answers the p95 is the largest RTT.
+# from one responder. network_round_trip_time_p95_ms: 95th-percentile RTT of
+# that responder's answers, nearest rank. Per link:
+# source_id {producer}/{peer}/{responder source_id} (protocol-specification.md
+# §2.1.2). Published while the link has two answers in the window, else nothing;
+# `period` is that link's own span. Below 20 answers the p95 is the largest RTT.
 network_ping_loss_pct:                  keelson.TimestampedFloatPeriod
 network_round_trip_time_jitter_ms:      keelson.TimestampedFloatPeriod
 network_round_trip_time_p95_ms:         keelson.TimestampedFloatPeriod
+### Scenarios and simulation ###
 scenario_status:                        keelson.ScenarioStatus
 scenario_event:                         keelson.ScenarioEvent      # What the exercise script did, and when — provenance a recording cannot reconstruct
 scenario_tick_ack:                      keelson.ScenarioTickAck    # A barrier participant acknowledging a tick to the clock authority
 simulation_status:                      keelson.SimulationStatus
+### Control, health and safety ###
 roc_status:                             keelson.ROCStatus
 operational_authority:                  keelson.OperationalAuthority
 entity_health:                          keelson.EntityHealth
@@ -43,7 +48,7 @@ control_ownership_event:                keelson.ControlOwnershipEvent  # Transfe
 warrant_record:                         keelson.WarrantRecord  # Append-only audit stream of claim standings; source_id names the producing evaluator
 test_object_status:                     keelson.TestObjectStatus   # ISO 22133 test-object state (monitoring only; see Crowsnest docs/ISO-22133.md)
 
-# Vehicle state (autopilot-driven)
+### Vehicle state (autopilot-driven) ###
 vehicle_mode:                           keelson.TimestampedString  # ArduPilot/PX4 mode name (MANUAL, GUIDED, HOLD, AUTO, ...)
 vehicle_armed:                          keelson.TimestampedBool
 vehicle_state:                          keelson.VehicleState       # Operational lifecycle/severity (MAVLink HEARTBEAT MAV_STATE)
@@ -56,7 +61,7 @@ fence_enabled:                          keelson.TimestampedBool    # Geofence en
 
 frame_transform:                        foxglove.FrameTransform
 
-# GNSS or other positioning system in WGS84 
+### GNSS or other positioning system in WGS84 ###
 location_fix:                           foxglove.LocationFix
 location_fix_accuracy_horizontal_m:     keelson.TimestampedFloat # Combined of (all) latitude and longitude stddev
 location_fix_accuracy_vertical_m:       keelson.TimestampedFloat
@@ -91,11 +96,13 @@ gnss_fix_duty_pct:                      keelson.TimestampedFloatPeriod
 # (mean sea level) at the GNSS fix location. Used to convert ellipsoidal height to orthometric height.
 location_fix_undulation_m:              keelson.TimestampedFloat
 
+### Geographic areas ###
 vessel_outline_geojson:                 keelson.TimestampedGeoJSON
 no_go_zone_geojson:                     keelson.TimestampedGeoJSON
 navigable_waters_geojson:               keelson.TimestampedGeoJSON
 waypoint_geojson:                       keelson.TimestampedGeoJSON
 
+### Heading, course and speed ###
 heading_true_north_deg:                 keelson.TimestampedFloat
 # Each <measurement>_setpoint is the value in force as a controller's reference
 # for that measurement: same type, unit and sign. Published by the controller
@@ -118,6 +125,7 @@ speed_through_water_knots:              keelson.TimestampedFloat
 speed_through_water_knots_setpoint:     keelson.TimestampedFloat
 speed_through_air_knots:                keelson.TimestampedFloat
 
+### Vessel identity and voyage ###
 vessel_type:                            keelson.VesselType 
 name:                                   keelson.TimestampedString
 imo_number:                             keelson.TimestampedInt
@@ -128,6 +136,7 @@ nav_status:                             keelson.VesselNavStatus
 destination:                            keelson.TimestampedString
 eta:                                    keelson.TimestampedTimestamp
 
+### Attitude and turning ###
 # Order of operation: yaw, pitch, roll (ISO 8855)
 roll_deg:                               keelson.TimestampedFloat
 roll_rate_degps:                        keelson.TimestampedFloat
@@ -144,6 +153,7 @@ turn_radius_m_setpoint:                 keelson.TimestampedFloat
 
 orientation_quaternion:                 keelson.TimestampedQuaternion
 
+### Vessel dimensions ###
 length_over_all_m:                      keelson.TimestampedFloat
 breadth_over_all_m:                     keelson.TimestampedFloat
 
@@ -161,7 +171,7 @@ air_draught_m:                          keelson.TimestampedFloat
 
 
 
-# Propulsion and steering
+### Propulsion and steering ###
 # A vessel with two of a device publishes two source_ids on the same subject,
 # never two subjects: the subject names the quantity, the source_id names the
 # device, and the instance is the LAST chunk of source_id. Carry the number the
@@ -214,6 +224,7 @@ engine_oil_temperature_celsius:         keelson.TimestampedFloat
 engine_coolant_temperature_celsius:     keelson.TimestampedFloat
 engine_coolant_pressure_psi:            keelson.TimestampedFloat
 
+### Tanks and batteries ###
 # Tank contents (NMEA 2000 PGN 127505 Fluid Level). As with propulsion above,
 # the fluid type and the tank instance the hardware reports belong in
 # source_id, never in the subject name:
@@ -234,10 +245,12 @@ battery_energy_consumed_wh:             keelson.TimestampedFloat
 battery_time_remaining_s:               keelson.TimestampedFloat
 battery_is_charging:                    keelson.TimestampedBool
 
+### Analog inputs ###
 # Generic analog input measurements (e.g. from a DAQ such as LabJack). The
 # scaled, true value after any external voltage-divider compensation.
 analog_voltage_v:                       keelson.TimestampedFloat
 
+### Air and water ###
 air_temperature_celsius:                keelson.TimestampedFloat
 air_relative_humidity_pct:              keelson.TimestampedFloat
 air_pressure_pa:                        keelson.TimestampedFloat
@@ -251,6 +264,7 @@ water_temperature_celsius:              keelson.TimestampedFloat
 water_salinity_ppt:                     keelson.TimestampedFloat
 water_speed_of_sound_mps:               keelson.TimestampedFloat
 
+### Depth and water level ###
 # Echo-sounder depth. Three subjects rather than one because an instrument
 # reports each directly — NMEA 0183 DBT / DBK / DBS, NMEA 2000 PGN 128267 — and
 # the offsets that relate them (transducer depth, keel depth) are not published
@@ -281,12 +295,14 @@ depth_below_surface_m:                  keelson.TimestampedFloat
 # astronomical part alone would be claiming a decomposition nobody made.
 water_level_above_chart_datum_m:        keelson.TimestampedFloat
 
+### Wind ###
 true_wind_direction_deg:                keelson.TimestampedFloat
 true_wind_angle_deg:                    keelson.TimestampedFloat
 true_wind_speed_mps:                    keelson.TimestampedFloat
 apparent_wind_angle_deg:                keelson.TimestampedFloat
 apparent_wind_speed_mps:                keelson.TimestampedFloat
 
+### Cameras, point clouds, alarms and audio ###
 image_raw:                              foxglove.RawImage
 image_compressed:                       foxglove.CompressedImage
 video_compressed:                       foxglove.CompressedVideo
@@ -297,6 +313,7 @@ point_cloud_compressed:                 foxglove.CompressedPointCloud
 alarm:                                  keelson.Alarm
 audio:                                  keelson.Audio
 
+### Motion, forces and inertial sensors ###
 linear_acceleration_mpss:               keelson.Decomposed3DVector
 angular_velocity_radps:                 keelson.Decomposed3DVector
 magnetic_field_gauss:                   keelson.Decomposed3DVector
@@ -325,6 +342,7 @@ moment_newton_meter:                    keelson.Decomposed3DVector
 imu_temperature_celsius:                keelson.TimestampedFloat
 integrated_circuit_temperature_celsius: keelson.TimestampedFloat
 
+### Radar and targets ###
 radar_spoke:                            keelson.RadarSpoke
 radar_sweep:                            keelson.RadarSweep
 
@@ -337,9 +355,11 @@ target_tcpa_s:                          keelson.TimestampedFloat
 target_bcr_m:                           keelson.TimestampedFloat
 target_bct_s:                           keelson.TimestampedFloat
 
+### Device uptime ###
 device_uptime_duration:                 keelson.TimestampedDuration
 
-# Compute host health. The machine Keelson runs ON, not the vessel it steers:
+### Compute host health ###
+# The machine Keelson runs ON, not the vessel it steers:
 # the logging PC, the onboard NUC, the ROV topside. source_id carries the
 # instance within the host -- the mountpoint or NIC name:
 #   pc/disk/data   pc/net/eth0
@@ -381,6 +401,7 @@ network_interface_up:                   keelson.TimestampedBool
 container_status:                       keelson.ContainerHostStatus  # on change + heartbeat
 container_stats:                        keelson.ContainerHostStats   # fixed-rate utilisation, opt-in
 
+### Radio links ###
 radio_channel_ppm_pct:                  keelson.TimestampedFloat
 
 # Cellular / data-link radio quality. Reported per link by the modem or router; use
@@ -391,7 +412,7 @@ radio_sinr_db:                          keelson.TimestampedFloat # Signal to int
 radio_rssi_dbm:                         keelson.TimestampedFloat # Received signal strength indicator
 radio_tx_power_dbm:                     keelson.TimestampedFloat # Modem transmit power
 
-# Radio link throughput and carrier bandwidth
+### Radio link throughput and carrier bandwidth ###
 radio_downlink_bitrate_bps:             keelson.TimestampedFloat
 radio_uplink_bitrate_bps:               keelson.TimestampedFloat
 radio_downlink_bandwidth_mhz:           keelson.TimestampedFloat
@@ -405,6 +426,7 @@ radio_earfcn:                           keelson.TimestampedInt    # Downlink car
 radio_band:                             keelson.TimestampedString
 radio_access_technology:                keelson.TimestampedString # LTE, NR, WCDMA, ...
 
+### Time, accuracy and receiver status ###
 timestamp:                              keelson.TimestampedTimestamp 
 
 # PASHR - RT300 proprietary roll and pitch sentence accuracy estimates
@@ -416,7 +438,7 @@ heading_accuracy_deg:                   keelson.TimestampedFloat # 1-sigma headi
 gnss_aiding_status:                     keelson.TimestampedInt   # 0=GPS only, 1=GPS+inertial
 imu_system_status:                      keelson.TimestampedInt   # 0=good, non-zero=error codes
 
-# Generic Controller Inputs
+### Generic controller inputs ###
 # The source_id encodes both the controller identity and the specific input.
 # Convention: <controller_id>/<input_name>
 # Example key expressions:
@@ -446,38 +468,40 @@ joystick_rt_pct:                         keelson.TimestampedFloat # Right trigge
 wheel_position_pct:                     keelson.TimestampedFloat
 lever_position_pct:                     keelson.TimestampedFloat
 
-altitude_above_msl_m:                   keelson.TimestampedFloat
-climb_rate_mps:                         keelson.TimestampedFloat
-
 # Vehicle stick-driving feeds into the existing joystick_* / dpad_* /
 # wheel_position_pct / lever_position_pct subjects above; the mavlink
 # connector subscribes to whichever subjects the operator wires via the
 # vehicle_control/v1 set_control_mapping RPC.
 
-# Replay
+### Altitude ###
+altitude_above_msl_m:                   keelson.TimestampedFloat
+climb_rate_mps:                         keelson.TimestampedFloat
+
+### Replay ###
 replay_status:                          keelson.ReplayStatus
 # replay_status is replay_control/v1's broadcast half; protocols/replay.yaml
 
-# Weather & sea state — atomic measurement subjects (one quantity each).
+### Weather and sea state ###
+# Atomic measurement subjects (one quantity each).
 # Wind lives on the existing true_wind_* subjects; it is not re-modelled here.
 # Derived classifications (Beaufort, visibility band, weather category) are
 # consumer-side mappings and are deliberately not subjects — see
 # protocol-specification.md §2.2.1.
 
-# Precipitation
+### Precipitation ###
 precipitation_type:                     keelson.PrecipitationType      # observed categorical (rain/snow/...)
 precipitation_rate_mmph:                keelson.TimestampedFloat        # instantaneous, mm/h
 precipitation_accumulation_mm:          keelson.TimestampedFloatPeriod  # total over the interval in `period` (1h, 24h, ...)
 
-# Visibility (the WMO band is a consumer-side mapping, not a subject)
+### Visibility (the WMO band is a consumer-side mapping, not a subject) ###
 visibility_range_m:                     keelson.TimestampedFloat
 
-# Sea state (instantaneous)
+### Sea state (instantaneous) ###
 wave_height_significant_m:              keelson.TimestampedFloat
 wave_period_s:                          keelson.TimestampedFloat
 wave_true_direction_deg:                keelson.TimestampedFloat        # direction waves come FROM, deg true north
 
-# Ice conditions
+### Ice conditions ###
 ice_present:                            keelson.TimestampedBool
 ice_concentration_pct:                  keelson.TimestampedFloat
 ice_thickness_m:                        keelson.TimestampedFloat
@@ -485,16 +509,16 @@ ice_type:                               keelson.IceType                 # observ
 ice_drift_speed_mps:                    keelson.TimestampedFloat
 ice_drift_direction_deg:                keelson.TimestampedFloat        # direction ice moves TOWARDS, deg true north
 
-# Windowed aggregates (a value over the trailing interval carried in `period`)
+### Windowed aggregates (a value over the trailing interval carried in `period`) ###
 true_wind_speed_max_mps:                keelson.TimestampedFloatPeriod
 wave_height_max_m:                      keelson.TimestampedFloatPeriod
 wave_height_mean_m:                     keelson.TimestampedFloatPeriod
 
-# Externally-authored products (bundled, carry provenance + a validity window)
+### Externally-authored products (bundled, carry provenance + a validity window) ###
 weather_alert:                          keelson.WeatherAlert
 weather_forecast:                       keelson.WeatherForecast
 
-# Route planning and navigation
+### Route planning and navigation ###
 # ONE SUBJECT PER TYPE. Lifecycle is carried in the payload — `Route.status`
 # and `Voyage.status` — never in the subject name. Earlier revisions of this
 # file also minted `route_active`, `route_planned` and `voyage_active`, which
@@ -519,7 +543,8 @@ envelope_exceedance:                    keelson.EnvelopeExceedance
 # needs a canonical protobuf encoding, which does not exist. See §6.3.1.
 route_signature:                        keelson.RouteSignatures
 
-# Navigation decisions — what a vessel's navigation function is doing, the encounters it assesses,
+### Navigation decisions ###
+# What a vessel's navigation function is doing, the encounters it assesses,
 # the action it advises and what became of that advice. ADVICE IS A RECORD, NEVER A
 # COMMAND: acting on it is a separate, authorised publish on the vehicle interfaces after an
 # advice_disposition of STATE_ACCEPTED. protocols/navigation_decisions.yaml is the normative
@@ -532,7 +557,8 @@ encounter:                              keelson.Encounter
 navigation_advice:                      keelson.NavigationAdvice
 advice_disposition:                     keelson.AdviceDisposition
 
-# Command authority — who currently has the conn
+### Command authority ###
+# Who currently has the conn.
 # A single-writer lease, parallel in shape to the route_edit_authority lease
 # that arrives with PR #141, but a SEPARATE lock: holding the conn does not
 # grant the right to edit the voyage plan. Distinct from roc_status (intent,
@@ -541,7 +567,8 @@ advice_disposition:                     keelson.AdviceDisposition
 command_authority:                      keelson.CommandAuthority
 command_request:                        keelson.CommandRequest
 
-# Collaborative checklists — operators working a shared procedure from more than one site
+### Collaborative checklists ###
+# Operators working a shared procedure from more than one site.
 # checklist_event is the append-only stream of what somebody did; checklist_state is a periodic
 # snapshot so a late joiner can bootstrap without replaying the stream; checklist_presence is a
 # heartbeat saying who is looking at what. checklist_procedure carries the *definition* — the item
