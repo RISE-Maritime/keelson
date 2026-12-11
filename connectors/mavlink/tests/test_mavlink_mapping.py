@@ -8,6 +8,7 @@ No Zenoh, no I/O.
 import math
 
 import pytest
+from pymavlink import mavutil
 from pymavlink.dialects.v20 import ardupilotmega as m
 
 from conftest import mavlink2keelson as mk
@@ -308,7 +309,19 @@ class TestGlobalPositionInt:
         assert fix.latitude == pytest.approx(57.578, rel=1e-6)
         assert fix.longitude == pytest.approx(11.95, rel=1e-6)
         assert fix.altitude == pytest.approx(12.345, rel=1e-6)
-        assert fix.frame_id == "wgs84"
+        # frame_id is a sensor frame, never a datum (spec §2.2.1): unknown
+        # unless --frame-id says where the fix is measured.
+        assert fix.frame_id == ""
+
+    def test_location_fix_carries_the_configured_frame(self):
+        out = dict(
+            (s, env)
+            for s, _, env in mk.map_global_position_int(
+                _build_global_position(), TS, frame_id="usv/base_link"
+            )
+        )
+        _, fix = _decode(out["location_fix"], LocationFix)
+        assert fix.frame_id == "usv/base_link"
 
     def test_heading_skipped_when_unknown(self):
         # hdg = 65535 means unknown.
@@ -435,6 +448,21 @@ class TestGpsRawInt:
         out = list(mk.map_gps_raw_int(self._build(cog=65535), TS))
         subjects = [s for s, _, _ in out]
         assert "course_over_ground_deg" not in subjects
+
+    def test_location_fix_frame_is_empty_unless_configured(self):
+        d = {s: env for s, _, env in mk.map_gps_raw_int(self._build(), TS)}
+        _, fix = _decode(d["location_fix"], LocationFix)
+        assert fix.frame_id == ""
+
+    def test_location_fix_carries_the_antenna_frame(self):
+        d = {
+            s: env
+            for s, _, env in mk.map_gps_raw_int(
+                self._build(), TS, frame_id="usv/gnss_aft"
+            )
+        }
+        _, fix = _decode(d["location_fix"], LocationFix)
+        assert fix.frame_id == "usv/gnss_aft"
 
 
 # ---------------------------------------------------------------------------
@@ -571,7 +599,8 @@ class TestPositionTargetGlobalInt:
         _, fix = _decode(out["navigation_target"], LocationFix)
         assert fix.latitude == pytest.approx(57.578, rel=1e-6)
         assert fix.longitude == pytest.approx(11.95, rel=1e-6)
-        assert fix.frame_id == "wgs84"
+        # A target is not measured at any sensor: no frame.
+        assert fix.frame_id == ""
         # Altitude is intentionally not published (frame-dependent, and
         # meaningless for a surface vessel) — left at the proto default.
         assert fix.altitude == 0.0
@@ -609,6 +638,39 @@ class TestDispatchTable:
 
         published = mk.dispatch(msg, _FakeSession(), "r", "e", "s")
         assert published == 0
+
+    def test_set_location_fix_frames_binds_each_stream(self):
+        # Through the dispatch table, as the recv loop calls it: the fused fix
+        # gets --frame-id, /gps_raw gets --gps-raw-frame-id.
+        saved = dict(mk.MESSAGE_HANDLERS)
+        try:
+            mk.set_location_fix_frames("usv/base_link", "usv/gnss_aft")
+            fused = dict(
+                (s, env)
+                for s, _, env in mk.MESSAGE_HANDLERS["GLOBAL_POSITION_INT"](
+                    _build_global_position(), TS
+                )
+            )
+            raw = dict(
+                (s, env)
+                for s, _, env in mk.MESSAGE_HANDLERS["GPS_RAW_INT"](
+                    TestGpsRawInt()._build(), TS
+                )
+            )
+        finally:
+            mk.MESSAGE_HANDLERS.clear()
+            mk.MESSAGE_HANDLERS.update(saved)
+        assert _decode(fused["location_fix"], LocationFix)[1].frame_id == (
+            "usv/base_link"
+        )
+        assert _decode(raw["location_fix"], LocationFix)[1].frame_id == "usv/gnss_aft"
+
+    def test_frame_flags_default_to_empty(self):
+        args = mk.build_arg_parser().parse_args(
+            ["-r", "r", "-e", "e", "-s", "s", "--mavlink-url", "udpin:0.0.0.0:1"]
+            + ["--target-system", "1"]
+        )
+        assert (args.frame_id, args.gps_raw_frame_id) == ("", "")
 
     def test_handler_keys_match_real_mavlink_message_names(self):
         # Each key in the dispatch table must be a real MAVLink message name.
@@ -712,6 +774,10 @@ class TestMapVibration:
 
 
 class TestMapMissionCurrent:
+    @pytest.fixture(autouse=True)
+    def _no_known_autopilots(self, monkeypatch):
+        monkeypatch.setattr(mk, "_AUTOPILOT_BY_COMPONENT", {})
+
     def test_no_cached_mission_yields_nothing(self):
         mk._set_cached_mission(None)
         out = list(mk.map_mission_current(m.MAVLink_mission_current_message(seq=1), TS))
@@ -746,7 +812,170 @@ class TestMapMissionCurrent:
         msg = m.MAVLink_mission_current_message(seq=0, total=5)
         assert list(mk.map_mission_current(msg, TS)) == []
 
+    @staticmethod
+    def _autopilot(monkeypatch, autopilot):
+        component = mk._component_of(m.MAVLink_mission_current_message(seq=0))
+        monkeypatch.setattr(mk, "_AUTOPILOT_BY_COMPONENT", {component: autopilot})
+
+    def test_ardupilot_total_excludes_the_home_item(self, monkeypatch):
+        # SITL: a 4-item upload (home + 3) streams MISSION_CURRENT total=3.
+        # Comparing that to the cache length made every ArduPilot mission look
+        # stale, so current_mission_item never reached the bus (#177).
+        self._autopilot(monkeypatch, m.MAV_AUTOPILOT_ARDUPILOTMEGA)
+        mk._set_cached_mission(_make_mission(4))
+        out = list(
+            mk.map_mission_current(
+                m.MAVLink_mission_current_message(seq=2, total=3), TS
+            )
+        )
+        assert len(out) == 1
+        _, payload = _decode(out[0][2], CurrentMissionItem)
+        assert (payload.seq, payload.total_items) == (2, 4)
+        # On ArduPilot, total == cache length means one item more than cached.
+        stale = m.MAVLink_mission_current_message(seq=2, total=4)
+        assert list(mk.map_mission_current(stale, TS)) == []
+
+    def test_px4_total_counts_every_item(self, monkeypatch):
+        self._autopilot(monkeypatch, m.MAV_AUTOPILOT_PX4)
+        mk._set_cached_mission(_make_mission(3))
+        assert (
+            len(
+                list(
+                    mk.map_mission_current(
+                        m.MAVLink_mission_current_message(seq=1, total=3), TS
+                    )
+                )
+            )
+            == 1
+        )
+        assert (
+            list(
+                mk.map_mission_current(
+                    m.MAVLink_mission_current_message(seq=1, total=2), TS
+                )
+            )
+            == []
+        )
+
+    def test_unknown_autopilot_accepts_either_convention(self):
+        mk._set_cached_mission(_make_mission(4))
+        for total in (3, 4):
+            msg = m.MAVLink_mission_current_message(seq=1, total=total)
+            assert len(list(mk.map_mission_current(msg, TS))) == 1
+
     def test_seq_out_of_range_means_stale_cache_and_skips(self):
         mk._set_cached_mission(_make_mission(3))
         msg = m.MAVLink_mission_current_message(seq=7)
         assert list(mk.map_mission_current(msg, TS)) == []
+
+
+# ---------------------------------------------------------------------------
+# NAV_CONTROLLER_OUTPUT -> cross_track_distance_m / waypoint_distance_m /
+# waypoint_bearing_north_deg (keelson #177)
+# ---------------------------------------------------------------------------
+
+
+class TestMapNavControllerOutput:
+    @pytest.fixture(autouse=True)
+    def _ardupilot_in_auto(self, monkeypatch):
+        monkeypatch.setattr(mk, "_AUTOPILOT_BY_COMPONENT", {})
+        monkeypatch.setattr(mk, "_MODE_BY_COMPONENT", {})
+        self._hear(m.MAV_AUTOPILOT_ARDUPILOTMEGA, mode="AUTO")
+
+    def _hear(self, autopilot, mode="AUTO"):
+        modes = mavutil.mode_mapping_byname(m.MAV_TYPE_GROUND_ROVER)
+        heartbeat = m.MAVLink_heartbeat_message(
+            type=m.MAV_TYPE_GROUND_ROVER,
+            autopilot=autopilot,
+            base_mode=m.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+            custom_mode=modes[mode],
+            system_status=m.MAV_STATE_ACTIVE,
+            mavlink_version=3,
+        )
+        list(mk.map_heartbeat(heartbeat, TS))
+
+    def _build(self, xtrack_error=0.0, wp_dist=100, target_bearing=90, nav_bearing=45):
+        return m.MAVLink_nav_controller_output_message(
+            nav_roll=0.0,
+            nav_pitch=0.0,
+            nav_bearing=nav_bearing,
+            target_bearing=target_bearing,
+            wp_dist=wp_dist,
+            alt_error=0.0,
+            aspd_error=0.0,
+            xtrack_error=xtrack_error,
+        )
+
+    def _out(self, **kwargs):
+        out = {}
+        for subject, suffix, envelope in mk.map_nav_controller_output(
+            self._build(**kwargs), TS
+        ):
+            assert suffix == ""
+            out[subject] = _decode(envelope, TimestampedFloat)[1]
+        return out
+
+    def test_publishes_the_three_progress_subjects_and_not_nav_bearing(self):
+        out = self._out(xtrack_error=0.0, wp_dist=26, target_bearing=90)
+        assert set(out) == {
+            "cross_track_distance_m",
+            "waypoint_distance_m",
+            "waypoint_bearing_north_deg",
+        }
+        assert out["waypoint_distance_m"].value == 26
+        assert out["waypoint_bearing_north_deg"].value == 90
+        assert out["waypoint_distance_m"].timestamp.ToNanoseconds() == TS
+
+    def test_ardupilot_port_positive_xtrack_becomes_keelson_starboard_positive(self):
+        # The SITL measurement this pins: 2.20 m to PORT of the track read
+        # xtrack_error = +2.19. keelson is +starboard / -port.
+        port = self._out(xtrack_error=2.19)
+        assert port["cross_track_distance_m"].value == pytest.approx(-2.19)
+        starboard = self._out(xtrack_error=-3.5)
+        assert starboard["cross_track_distance_m"].value == pytest.approx(3.5)
+
+    @pytest.mark.parametrize(
+        "raw,expected", [(-90, 270), (0, 0), (359, 359), (-180, 180)]
+    )
+    def test_bearing_is_normalised_to_0_360(self, raw, expected):
+        out = self._out(target_bearing=raw)
+        assert out["waypoint_bearing_north_deg"].value == expected
+
+    def test_all_three_zero_means_no_waypoint_and_publishes_nothing(self):
+        # SITL: GUIDED with no target set, or steering by heading.
+        assert self._out(xtrack_error=0.0, wp_dist=0, target_bearing=0) == {}
+
+    @pytest.mark.parametrize(
+        "field", [{"xtrack_error": 0.1}, {"wp_dist": 1}, {"target_bearing": 1}]
+    )
+    def test_one_value_other_than_zero_is_a_reading(self, field):
+        zeros = {"xtrack_error": 0.0, "wp_dist": 0, "target_bearing": 0}
+        assert len(self._out(**{**zeros, **field})) == 3
+
+    def test_circle_publishes_nothing_and_leaving_it_resumes(self):
+        # SITL: in CIRCLE, xtrack_error is never negative, and wp_dist and
+        # target_bearing are to the centre.
+        self._hear(m.MAV_AUTOPILOT_ARDUPILOTMEGA, mode="CIRCLE")
+        assert self._out(xtrack_error=5.0) == {}
+        self._hear(m.MAV_AUTOPILOT_ARDUPILOTMEGA, mode="GUIDED")
+        assert len(self._out(xtrack_error=5.0)) == 3
+
+    def test_other_autopilots_publish_nothing(self):
+        self._hear(m.MAV_AUTOPILOT_PX4)
+        assert self._out(xtrack_error=5.0) == {}
+
+    def test_publishes_nothing_until_the_autopilot_is_known(self, monkeypatch):
+        monkeypatch.setattr(mk, "_AUTOPILOT_BY_COMPONENT", {})
+        assert self._out(xtrack_error=5.0) == {}
+
+    def test_is_dispatched_and_its_subjects_are_declared(self):
+        assert (
+            mk.MESSAGE_HANDLERS["NAV_CONTROLLER_OUTPUT"] is mk.map_nav_controller_output
+        )
+        for subject in (
+            "cross_track_distance_m",
+            "waypoint_distance_m",
+            "waypoint_bearing_north_deg",
+        ):
+            assert subject in mk.MAVLINK_SUPPORTED_SUBJECTS
+            assert keelson.is_subject_well_known(subject)

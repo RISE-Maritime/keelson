@@ -12,6 +12,8 @@ import time
 import pytest
 import zenoh
 
+import keelson
+
 from keelson.interfaces import RpcError, invoke_procedure
 from keelson.interfaces.ErrorResponse_pb2 import ErrorResponse
 from keelson.interfaces.ReplayControl_pb2 import (
@@ -44,6 +46,7 @@ def replay_control_server(session):
         req = SetSpeedRequest()
         req.ParseFromString(op.request_bytes)
         seen["speed"] = req.speed
+        seen["caller"] = op.caller
         op.reply_ok(ReplaySuccessResponse())
 
     def _seek(op: RpcOp):
@@ -83,6 +86,23 @@ def test_invoke_procedure_ok_round_trip(session, replay_control_server):
     # The dynamic response class mirrors the generated one by full name.
     assert response.DESCRIPTOR.full_name == (ReplaySuccessResponse.DESCRIPTOR.full_name)
     assert replay_control_server["speed"] == pytest.approx(2.5)
+
+
+@pytest.mark.e2e
+def test_invoke_procedure_sends_the_attachment(session, replay_control_server):
+    invoke_procedure(
+        session,
+        REALM,
+        ENTITY,
+        "replay_control",
+        "v1",
+        "set_speed",
+        RESPONDER,
+        request=SetSpeedRequest(speed=1.0),
+        timeout=5.0,
+        attachment=keelson.caller_attachment("roc-gbg", "console/2", "carl"),
+    )
+    assert replay_control_server["caller"] == "roc-gbg/console/2"
 
 
 @pytest.mark.e2e

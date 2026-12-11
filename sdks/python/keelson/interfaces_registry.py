@@ -21,7 +21,7 @@ generator emits from ``interfaces/*.proto``.
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Mapping, Optional, Tuple
 
 from google.protobuf import descriptor_pool, message_factory
 from google.protobuf.descriptor import Descriptor, ServiceDescriptor
@@ -116,6 +116,7 @@ def invoke_procedure(
     responder_id: str,
     request: Any = b"",
     timeout: Optional[float] = 10.0,
+    attachment: Optional[Mapping[str, str]] = None,
 ) -> Message:
     """Call one RPC procedure and return the decoded response message.
 
@@ -127,6 +128,11 @@ def invoke_procedure(
     currently defines single-reply procedures). No reply within
     ``timeout`` raises ``TimeoutError``; a ``reply_err`` carrying an
     ``ErrorResponse`` raises :class:`RpcError`.
+
+    ``attachment`` is sent as the RPC attachment (protocol-specification.md
+    §3.8), e.g. ``keelson.caller_attachment(entity_id, source_id, "carl")``.
+    New keys need no new parameter. A ``caller`` that is not a valid
+    ``{entity_id}/{source_id}`` raises ``ValueError`` before anything is sent.
     """
     from keelson.interfaces.ErrorResponse_pb2 import ErrorResponse
 
@@ -143,6 +149,14 @@ def invoke_procedure(
     get_kwargs = {"payload": payload}
     if timeout is not None:
         get_kwargs["timeout"] = timeout
+    if attachment:
+        from keelson.scaffolding.rpc import encode_rpc_attachment
+
+        caller = attachment.get(keelson.ATTACHMENT_CALLER)
+        if caller is not None and not keelson.is_valid_caller(caller):
+            raise ValueError(f"not a valid caller identity: {caller!r}")
+
+        get_kwargs["attachment"] = encode_rpc_attachment(attachment)
 
     for reply in session.get(key, **get_kwargs):
         if reply.ok is not None:
