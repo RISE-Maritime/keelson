@@ -47,8 +47,8 @@ docker run --rm --network host \
   --volume /home/user/rec_klog:/rec_klog \
   ghcr.io/rise-maritime/keelson \
   "keelson2klog --output /rec_klog/2024-05-15.klog \
-               -k rise/v0/my_vessel/pubsub/** \
-               -k rise/v0/my_vessel/pubsub/**/@target/**"
+               -k rise/@v0/my_vessel/pubsub/** \
+               -k rise/@v0/my_vessel/pubsub/**/@target/**"
 ```
 
 
