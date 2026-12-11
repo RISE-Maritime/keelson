@@ -26,6 +26,7 @@ import os
 import queue
 import threading
 import time
+import uuid
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -59,6 +60,7 @@ from keelson.payloads.Primitives_pb2 import (
 from keelson.payloads.SensorStatus_pb2 import SensorStatus
 from keelson.payloads.VehicleState_pb2 import VehicleState
 from keelson.payloads.Coordinate_pb2 import Coordinate
+from keelson.interfaces.ErrorResponse_pb2 import ErrorResponse
 from keelson.interfaces.VehicleCommon_pb2 import CommandResult
 from keelson.interfaces.VehicleNavigation_pb2 import (
     NavigationTarget,
@@ -127,6 +129,7 @@ from keelson.interfaces.MavlinkCommand_pb2 import (
 from keelson.payloads.foxglove.LocationFix_pb2 import LocationFix
 from keelson.payloads.LocationFixQuality_pb2 import LocationFixQuality
 from keelson.scaffolding import (
+    EmergencyStopLatch,
     GracefulShutdown,
     RpcOp,
     add_common_arguments,
@@ -872,6 +875,7 @@ MESSAGE_HANDLERS: dict[str, Callable[..., Mapping]] = {
 # autopilot actually streams. Declared unconditionally per capability
 # semantics. Kept in sync manually with the `yield` sites in `map_*` above.
 MAVLINK_SUPPORTED_SUBJECTS = (
+    "emergency_stop_state",  # published by the emergency stop latch, not a map_* site
     "vehicle_mode",
     "vehicle_armed",
     "vehicle_state",
@@ -1527,6 +1531,10 @@ class ControlAxisState:
         # log line per transition instead of per skipped sample.
         self._emitting: bool = False
         self._lock = threading.Lock()
+        # Output gate: while it returns True nothing is emitted, whatever
+        # mapping is installed. Wired to the emergency stop latch, so a
+        # mapping installed by a call that raced a STOP drives nothing.
+        self.blocked: Callable[[], bool] = lambda: False
 
     def set_mapping(self, mapping: ControlAxisMapping) -> None:
         """Replace the active mapping atomically. Validates axis names
@@ -1633,6 +1641,8 @@ class ControlAxisState:
                 return
             axis.last_value = float(msg.value)
             axis.last_received_at = now
+            if self.blocked():
+                return
             # Throttle gate.
             if (
                 self._min_interval_s > 0.0
@@ -2805,16 +2815,34 @@ def _install_injection_mappings(
 # with the traceback, and never escapes to the callback thread).
 
 
+# Procedures served while the emergency stop is latched: reads, and the
+# legacy emergency_stop itself. Every other procedure is an act and is refused
+# with INVALID_STATE until reset (protocols/emergency_stop.yaml).
+_SERVED_WHILE_LATCHED = frozenset(
+    {
+        "get_param",
+        "list_params",
+        "download_mission",
+        "get_control_mapping",
+        "emergency_stop",
+    }
+)
+
+
 def _build_rpc_handlers(
     handlers: dict[str, Callable[..., None]],
     mav,
     args: argparse.Namespace,
     target_component: int,
+    estop: Optional[EmergencyStopLatch] = None,
 ) -> dict[str, Callable[[RpcOp], None]]:
-    return {
-        proc: functools.partial(handler, mav, args, target_component=target_component)
-        for proc, handler in handlers.items()
-    }
+    built = {}
+    for proc, handler in handlers.items():
+        bound = functools.partial(handler, mav, args, target_component=target_component)
+        if estop is not None and proc not in _SERVED_WHILE_LATCHED:
+            bound = estop.guard(bound)
+        built[proc] = bound
+    return built
 
 
 def _setup_rpc_queryables(
@@ -2822,6 +2850,7 @@ def _setup_rpc_queryables(
     args: argparse.Namespace,
     mav,
     target_component: int,
+    estop: Optional[EmergencyStopLatch] = None,
 ) -> list:
     """Serve every RPC interface the connector implements, one
     :func:`serve_rpc` call per ``(interface, version)``. Each call declares
@@ -2837,7 +2866,7 @@ def _setup_rpc_queryables(
             responder_id=args.source_id,
             interface=interface,
             version="v1",
-            handlers=_build_rpc_handlers(handlers, mav, args, target_component),
+            handlers=_build_rpc_handlers(handlers, mav, args, target_component, estop),
             log=logger,
         )
         queryables.extend(server.queryables)
@@ -3779,8 +3808,37 @@ _FLIGHT_TERMINATION_UNSUPPORTED_TYPES = frozenset(
 )
 
 
-def _handle_emergency_stop(mav, args, op: RpcOp, target_component: int) -> None:
-    EmergencyStopRequest().ParseFromString(op.request_bytes)
+# The cut is retried until the autopilot accepts it: a lost frame on a lossy
+# link must not leave the vehicle armed behind a LATCHED state.
+_CUT_ATTEMPTS = 3
+_CUT_ACK_TIMEOUT_S = 1.0
+
+
+def _cut_outputs(mav, args, target_component: int):
+    """Cut the autopilot's outputs, retrying until accepted (at most
+    ``_CUT_ATTEMPTS`` times). Returns the last (CommandResult, raw, detail)
+    and logs an error if the cut was never accepted."""
+    for attempt in range(1, _CUT_ATTEMPTS + 1):
+        result, raw, detail = _cut_outputs_once(mav, args, target_component)
+        if result == CommandResult.COMMAND_RESULT_ACCEPTED:
+            return result, raw, detail
+        logger.warning(
+            "Emergency stop cut attempt %d/%d not accepted: %s",
+            attempt,
+            _CUT_ATTEMPTS,
+            detail,
+        )
+    logger.error(
+        "Emergency stop cut NOT accepted after %d attempts; the vehicle may "
+        "still be armed. Stop again to retry. Last outcome: %s",
+        _CUT_ATTEMPTS,
+        detail,
+    )
+    return result, raw, detail
+
+
+def _cut_outputs_once(mav, args, target_component: int):
+    """One cut command and its ACK. Returns (CommandResult, raw, detail)."""
     vehicle_type = getattr(args, "_vehicle_type", None)
     if vehicle_type in _FLIGHT_TERMINATION_UNSUPPORTED_TYPES:
         # ArduPilot Rover (ground rover / surface boat) does not implement
@@ -3791,7 +3849,9 @@ def _handle_emergency_stop(mav, args, op: RpcOp, target_component: int) -> None:
         _send_arm_disarm(
             mav, args.target_system, target_component, arm=False, force=True
         )
-        result, raw, ack_detail = _wait_command_ack(mav, cmd, timeout=2.0)
+        result, raw, ack_detail = _wait_command_ack(
+            mav, cmd, timeout=_CUT_ACK_TIMEOUT_S
+        )
         detail = "rover/boat: force-disarm (COMPONENT_ARM_DISARM force)"
         if ack_detail:
             detail = f"{detail}; {ack_detail}"
@@ -3804,7 +3864,31 @@ def _handle_emergency_stop(mav, args, op: RpcOp, target_component: int) -> None:
             cmd,
             1.0,
         )
-        result, raw, detail = _wait_command_ack(mav, cmd, timeout=2.0)
+        result, raw, detail = _wait_command_ack(mav, cmd, timeout=_CUT_ACK_TIMEOUT_S)
+    return result, raw, detail
+
+
+def _make_estop_cut(mav, args, target_component: int, control_axis_state):
+    """The latch's cut action: drop every control-axis connection, then cut
+    the autopilot's outputs. Safe to repeat."""
+
+    def _cut() -> None:
+        control_axis_state.set_mapping(ControlAxisMapping())
+        _cut_outputs(mav, args, target_component)
+
+    return _cut
+
+
+def _handle_emergency_stop(mav, args, op: RpcOp, target_component: int) -> None:
+    """Legacy vehicle_lifecycle/v1 emergency_stop (deprecated; use
+    emergency_stop/v1). Latches the same latch if it is clear, so a STOP
+    latched through emergency_stop/v1 keeps its request_id, then cuts for the
+    reply's outcome."""
+    EmergencyStopRequest().ParseFromString(op.request_bytes)
+    estop: Optional[EmergencyStopLatch] = getattr(args, "_estop", None)
+    if estop is not None and not estop.latched:
+        estop.trigger(uuid.uuid4().hex)
+    result, raw, detail = _cut_outputs(mav, args, target_component)
     op.query.reply(
         op.reply_key,
         EmergencyStopResponse(
@@ -4001,6 +4085,15 @@ def _handle_set_control_mapping(
         control_axis_state.set_mapping(req)
     except ValueError as exc:
         op.reply_err(f"set_control_mapping: {exc}")
+        return
+    # A STOP may have latched while this call was past the guard (the
+    # SYSID_MYGCS read above takes time). The latch is set before its cut
+    # runs, so either the cut cleared this mapping or this check sees the
+    # latch: a mapping never survives a STOP into the reset.
+    estop: Optional[EmergencyStopLatch] = getattr(args, "_estop", None)
+    if estop is not None and estop.latched:
+        control_axis_state.set_mapping(ControlAxisMapping())
+        op.reply_err("emergency stop latched", ErrorResponse.Code.INVALID_STATE)
         return
     op.query.reply(op.reply_key, ControlAxisMappingAck().SerializeToString())
 
@@ -4214,10 +4307,10 @@ def run(args: argparse.Namespace) -> int:
     with (
         GracefulShutdown() as shutdown,
         zenoh.open(conf) as session,
-        # Subject-level tokens only — the 7 RPC interface tokens
+        # Subject-level tokens only — the 8 RPC interface tokens
         # (vehicle_param, mavlink_command, vehicle_navigation,
         # vehicle_lifecycle, vehicle_mission, vehicle_geofence,
-        # vehicle_control) are declared by serve_rpc() below, one per
+        # vehicle_control, emergency_stop) are declared by serve_rpc() below, one per
         # interface.
         declare_liveliness(
             session,
@@ -4276,6 +4369,7 @@ def run(args: argparse.Namespace) -> int:
             logger.info("Outgoing HEARTBEAT disabled (--heartbeat-interval 0)")
 
         control_axis_state: Optional[ControlAxisState] = None
+        estop: Optional[EmergencyStopLatch] = None
         rpc_queryables: list = []
         try:
             # Wait for the first HEARTBEAT before reading params — the
@@ -4323,8 +4417,24 @@ def run(args: argparse.Namespace) -> int:
             # RPC queryables — every downlink command path goes through
             # here. Each queryable's callback runs synchronously on its own
             # dedicated Zenoh callback thread.
+            # Emergency stop latch (emergency_stop/v1): served before the
+            # other RPCs so their acts are guarded from the first call.
+            estop = EmergencyStopLatch(
+                session,
+                base_path=args.realm,
+                entity_id=args.entity_id,
+                source_id=args.source_id,
+                cut=_make_estop_cut(
+                    mav, args, args.target_component, control_axis_state
+                ),
+                log=logger,
+            )
+            estop.serve()
+            args._estop = estop
+            control_axis_state.blocked = lambda: estop.latched
+
             rpc_queryables = _setup_rpc_queryables(
-                session, args, mav, args.target_component
+                session, args, mav, args.target_component, estop
             )
 
             # Recv runs on its own thread; the main thread polls the rate
@@ -4370,6 +4480,8 @@ def run(args: argparse.Namespace) -> int:
                     q.undeclare()
                 except Exception:  # noqa: BLE001
                     pass
+            if estop is not None:
+                estop.close()
             shutdown.request()
             recv_thread.join(timeout=max(2.0, args.recv_timeout + 0.5))
             with _HOOK_LOCK:

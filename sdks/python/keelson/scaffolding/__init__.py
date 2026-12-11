@@ -19,6 +19,7 @@ These utilities are designed for any Keelson application type:
 
 from .cli import add_common_arguments, create_zenoh_config
 from .configurable import make_configurable
+from .emergency_stop import EmergencyStopLatch, LatchMismatch
 from .exceptions import suppress_exception
 from .liveliness import (
     LivelinessMonitor,
@@ -46,6 +47,8 @@ __all__ = [
     "check_queue_backpressure",
     "create_zenoh_config",
     "declare_liveliness",
+    "EmergencyStopLatch",
+    "LatchMismatch",
     "declare_liveliness_token",
     "declare_publisher",
     "declare_publisher_for_subject",

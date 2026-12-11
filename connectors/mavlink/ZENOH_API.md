@@ -581,7 +581,9 @@ connector understood the request and asked the autopilot" → typed response;
 | `VehicleNavigation` | `vehicle_navigation/v1` | `set_steering_order` | `SetSteeringOrderRequest` → `SetSteeringOrderResponse` |
 | `VehicleLifecycle` | `vehicle_lifecycle/v1` | `arm` | `ArmRequest` → `ArmResponse` |
 | `VehicleLifecycle` | `vehicle_lifecycle/v1` | `set_mode` | `SetModeRequest` → `SetModeResponse` (adds `mode_actual`) |
-| `VehicleLifecycle` | `vehicle_lifecycle/v1` | `emergency_stop` | `EmergencyStopRequest` → `EmergencyStopResponse` |
+| `VehicleLifecycle` | `vehicle_lifecycle/v1` | `emergency_stop` | `EmergencyStopRequest` → `EmergencyStopResponse` (legacy; latches, see below) |
+| `EmergencyStop` | `emergency_stop/v1` | `stop` | `StopRequest` → `EmergencyStopState` |
+| `EmergencyStop` | `emergency_stop/v1` | `reset` | `ResetRequest` → `EmergencyStopState` |
 | `VehicleLifecycle` | `vehicle_lifecycle/v1` | `save_params` | `SaveParamsRequest` → `SaveParamsResponse` |
 | `VehicleMission` | `vehicle_mission/v1` | `upload_mission` | `Mission` → `MissionUploadResponse` |
 | `VehicleMission` | `vehicle_mission/v1` | `download_mission` | `google.protobuf.Empty` → `Mission` |
@@ -684,7 +686,24 @@ socket; RPC handlers cannot stall telemetry.
   `MAV_CMD_DO_FLIGHTTERMINATION`. The connector picks the mapping from the
   vehicle's `MAV_TYPE`, captured from its first HEARTBEAT — so on
   rover/boat the RPC actually stops the vehicle instead of returning a
-  silent `UNSUPPORTED`.
+  silent `UNSUPPORTED`. **Deprecated:** it feeds the same latch as
+  `emergency_stop/v1` (keeping an already latched `request_id`) and will be
+  removed once callers have moved to `emergency_stop/v1`.
+- **`emergency_stop/v1` `stop` / `reset`** — the latch
+  (`protocols/emergency_stop.yaml`). `stop` drops every control-axis
+  connection, then cuts the outputs as above, retrying up to 3 times (1 s
+  ACK wait each) and logging an error if the autopilot never accepts. Every
+  `stop` cuts again, also while latched, so stopping again retries. While
+  latched no `RC_CHANNELS_OVERRIDE` is sent, whatever mapping exists. While latched every procedure
+  except `get_param`, `list_params`, `download_mission`,
+  `get_control_mapping` and the legacy `emergency_stop` is refused with
+  `ErrorResponse` `INVALID_STATE`. `reset` must name the latched
+  `request_id`; control mappings are not restored. Injection mappings from
+  `--injection-config` are deployment config: a stop leaves them in place. The state is published on
+  `emergency_stop_state/{source_id}` on every change and every 5 s. A stopper
+  calls `stop` on `.../@rpc/emergency_stop/v1/stop/**` with
+  `QueryTarget.ALL` to reach every executor at once, and waits at least 5 s
+  for replies.
 - **`save_params`** — persists in-memory params to non-volatile storage.
   Maps onto `MAV_CMD_PREFLIGHT_STORAGE`. **No-op on ArduPilot:** ArduPilot
   persists every `set_param` write to storage immediately, so the bulk

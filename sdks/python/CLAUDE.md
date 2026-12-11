@@ -58,6 +58,7 @@ Application scaffolding subpackage. Exports in `scaffolding/__init__.py`:
 | `exceptions.py` | `suppress_exception()` |
 | `logging.py` | `setup_logging()` |
 | `configurable.py` | `make_configurable()` (serves `configurable/v1` via `serve_rpc`) |
+| `emergency_stop.py` | `EmergencyStopLatch` (executor side of `emergency_stop/v1`: latch, `guard()` for acts, `emergency_stop_state` publishing), `LatchMismatch` |
 | `qos_zenoh.py` | `declare_publisher()`, `declare_publisher_for_subject()`, `zenoh_publisher_kwargs()` |
 
 `qos_zenoh.py` is the zenoh adapter for `keelson.qos`: prefer
@@ -82,7 +83,7 @@ The generate script runs `sed` to fix foxglove imports in `payloads/foxglove/*_p
 uv run pytest -vv sdks/python/tests/
 ```
 
-Test files: `test_sdk.py`, `test_helpers.py`, `test_codec.py`, `test_codec_zenoh_cli_e2e.py` (drives the real zenoh-cli; dev group), `test_protobuf_compat.py` (declared protobuf floor covers the gencode stamp), `test_liveliness_wildcards.py`, `test_scaffolding_cli.py`, `test_scaffolding_logging.py`, `test_scaffolding_signals.py`, `test_scaffolding_exceptions.py`, `test_scaffolding_queue_utils.py`
+Test files: `test_sdk.py`, `test_helpers.py`, `test_codec.py`, `test_codec_zenoh_cli_e2e.py` (drives the real zenoh-cli; dev group), `test_protobuf_compat.py` (declared protobuf floor covers the gencode stamp), `test_liveliness_wildcards.py`, `test_scaffolding_cli.py`, `test_scaffolding_logging.py`, `test_scaffolding_signals.py`, `test_scaffolding_exceptions.py`, `test_scaffolding_queue_utils.py`, `test_emergency_stop_latch.py`, `test_emergency_stop_e2e.py` (two zenoh peers, wildcard `stop`)
 
 ## Entry Points
 

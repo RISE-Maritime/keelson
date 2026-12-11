@@ -79,6 +79,12 @@ def _args(target_system=1, vehicle_type=None):
     return args
 
 
+@pytest.fixture(autouse=True)
+def _fast_cut_ack(monkeypatch):
+    # The emergency stop cut waits for an ACK per attempt; mocks never ACK.
+    monkeypatch.setattr(mavlink2keelson, "_CUT_ACK_TIMEOUT_S", 0.01)
+
+
 def _make_op(request_msg, procedure: str):
     """Build an RpcOp wrapping a serialized request + a mock query."""
     query = MagicMock()
@@ -628,6 +634,146 @@ class TestEmergencyStop:
         assert "force-disarm" in resp.detail
 
 
+class TestEmergencyStopLatch:
+    """emergency_stop/v1 latch wiring: acts guarded, reads served, the legacy
+    RPC feeding the same latch and the cut dropping every axis connection."""
+
+    def _latch(self, mav, args, control_axis_state):
+        latch = mavlink2keelson.EmergencyStopLatch(
+            MagicMock(),
+            base_path="r",
+            entity_id="e",
+            source_id="mav/0",
+            cut=mavlink2keelson._make_estop_cut(mav, args, 0, control_axis_state),
+        )
+        args._estop = latch
+        return latch
+
+    def test_acts_refused_and_reads_served_while_latched(self):
+        mav = _mock_mav()
+        args = _args()
+        latch = self._latch(mav, args, MagicMock())
+        handlers = mavlink2keelson._build_rpc_handlers(
+            {"arm": MagicMock(), "get_param": MagicMock()}, mav, args, 0, latch
+        )
+        latch.trigger("s-1")
+
+        act = _make_op(EmergencyStopRequest(), "arm")
+        handlers["arm"](act)
+        act.query.reply_err.assert_called_once()
+        err = ErrorResponse()
+        err.ParseFromString(act.query.reply_err.call_args.args[0])
+        assert err.code == ErrorResponse.Code.INVALID_STATE
+
+        read = _make_op(EmergencyStopRequest(), "get_param")
+        handlers["get_param"](read)
+        read.query.reply_err.assert_not_called()
+
+    def test_legacy_rpc_latches_and_drops_axis_connections(self):
+        mav = _mock_mav()
+        args = _args(vehicle_type=mavlink_dialect.MAV_TYPE_SURFACE_BOAT)
+        axes = MagicMock()
+        latch = self._latch(mav, args, axes)
+
+        op = _make_op(EmergencyStopRequest(), "emergency_stop")
+        mavlink2keelson._handle_emergency_stop(mav, args, op, 0)
+
+        assert latch.latched
+        axes.set_mapping.assert_called_once()
+        assert len(axes.set_mapping.call_args.args[0].axes) == 0
+        call = mav.mav.command_long_send.call_args.args
+        assert call[2] == mavlink_dialect.MAV_CMD_COMPONENT_ARM_DISARM
+        resp = EmergencyStopResponse()
+        resp.ParseFromString(op.query.reply.call_args.args[1])
+        assert "force-disarm" in resp.detail
+
+    @pytest.mark.parametrize(
+        "interface,procedure",
+        [
+            (interface, procedure)
+            for interface, handlers in mavlink2keelson._RPC_HANDLERS_BY_INTERFACE.items()
+            for procedure in handlers
+            if procedure not in mavlink2keelson._SERVED_WHILE_LATCHED
+        ],
+    )
+    def test_every_act_in_the_handler_table_is_refused_while_latched(
+        self, interface, procedure
+    ):
+        # Pins the real table, so a procedure added later is guarded too.
+        mav = _mock_mav()
+        args = _args()
+        latch = self._latch(mav, args, MagicMock())
+        handlers = mavlink2keelson._build_rpc_handlers(
+            mavlink2keelson._RPC_HANDLERS_BY_INTERFACE[interface], mav, args, 0, latch
+        )
+        latch.trigger("s-1")
+        mav.mav.reset_mock()
+
+        op = _make_op(EmergencyStopRequest(), procedure)
+        handlers[procedure](op)
+
+        err = ErrorResponse()
+        err.ParseFromString(op.query.reply_err.call_args.args[0])
+        assert err.code == ErrorResponse.Code.INVALID_STATE
+        assert not mav.mav.method_calls  # nothing sent to the autopilot
+
+    def test_unaccepted_cut_is_retried_and_logged(self, caplog):
+        mav = _mock_mav()  # never ACKs
+        args = _args(vehicle_type=mavlink_dialect.MAV_TYPE_SURFACE_BOAT)
+        latch = self._latch(mav, args, MagicMock())
+
+        with caplog.at_level("ERROR"):
+            latch.trigger("s-1")
+
+        assert latch.latched
+        assert mav.mav.command_long_send.call_count == mavlink2keelson._CUT_ATTEMPTS
+        assert any("NOT accepted" in r.message for r in caplog.records)
+
+    def test_mapping_installed_past_the_guard_is_dropped_when_latched(
+        self, monkeypatch
+    ):
+        # set_control_mapping passed the guard, then a STOP latched while it
+        # read SYSID_MYGCS: the mapping it installs must not survive.
+        monkeypatch.setattr(
+            mavlink2keelson, "_read_params", lambda *a, **kw: {"SYSID_MYGCS": 255.0}
+        )
+        mav = _mock_mav()
+        axes = MagicMock()
+        args = argparse.Namespace(
+            _control_axis_state=axes,
+            mavlink_url="udpin:0.0.0.0:14550",
+            target_system=1,
+            source_system=255,
+            _vehicle_type=None,
+        )
+        latch = self._latch(mav, args, axes)
+        latch.trigger("s-1")
+        axes.reset_mock()
+
+        req = ControlAxisMapping(
+            axes={"steering": ControlAxis(subject="joystick_x_pct", source_id="js")}
+        )
+        op = _make_op(req, "set_control_mapping")
+        mavlink2keelson._handle_set_control_mapping(mav, args, op, 0)
+
+        assert len(axes.set_mapping.call_args.args[0].axes) == 0
+        err = ErrorResponse()
+        err.ParseFromString(op.query.reply_err.call_args.args[0])
+        assert err.code == ErrorResponse.Code.INVALID_STATE
+
+    def test_legacy_rpc_while_latched_keeps_the_latched_request_id(self):
+        mav = _mock_mav()
+        args = _args(vehicle_type=mavlink_dialect.MAV_TYPE_SURFACE_BOAT)
+        latch = self._latch(mav, args, MagicMock())
+        latch.trigger("s-1")
+
+        op = _make_op(EmergencyStopRequest(), "emergency_stop")
+        mavlink2keelson._handle_emergency_stop(mav, args, op, 0)
+
+        assert latch.state().request_id == "s-1"
+        op.query.reply.assert_called_once()
+
+
 class TestSaveParams:
     def test_sends_preflight_storage(self):
         mav = _mock_mav()
@@ -800,6 +946,21 @@ class TestControlAxisState:
         mav = _mock_mav()
         state = mavlink2keelson.ControlAxisState(session, args, mav)
         return state, session, mav
+
+    def test_nothing_emitted_while_blocked(self):
+        # The emergency stop gate: a mapping that is installed anyway
+        # (raced a STOP) drives nothing while the latch is set.
+        state, session, mav = self._make_state()
+        state.blocked = lambda: True
+        state.set_mapping(
+            ControlAxisMapping(
+                axes={"steering": ControlAxis(subject="joystick_x_pct", source_id="js")}
+            )
+        )
+        callback = session.declare_subscriber.call_args.args[1]
+        callback(_mock_sample(100.0))
+        callback(_mock_sample(100.0))
+        assert mav.mav.rc_channels_override_send.call_count == 0
 
     def test_starts_with_no_subscribers(self):
         state, session, _ = self._make_state()

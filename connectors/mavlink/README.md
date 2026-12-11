@@ -329,7 +329,7 @@ vehicle liveness.
 ## Security
 
 **The connector's entire command surface is unauthenticated.** Every RPC —
-`arm`, `set_mode`, `emergency_stop`, mission and geofence uploads, parameter
+`arm`, `set_mode`, `emergency_stop` (and `emergency_stop/v1` `stop`/`reset`), mission and geofence uploads, parameter
 writes, the `send_command_long` escape hatch — is served as a plain Zenoh
 queryable with **no authentication and no authorization**. Any client that
 can reach the connector's `@rpc` keyspace can arm and drive the vessel.

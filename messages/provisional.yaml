@@ -16,6 +16,7 @@
 
 interfaces:
   alarm_ack/v1:                         {since: 0.6.0, issue: 297}
+  emergency_stop/v1:                    {since: 0.6.0, issue: 485}
   route_planner/v1:                     {since: 0.6.0, issue: 187}
 
 # A single procedure of an interface that is not itself provisional:
@@ -23,5 +24,6 @@ interfaces:
 procedures: {}
 
 subjects:
+  emergency_stop_state:                 {since: 0.6.0, issue: 485}
   route_edit_request:                   {since: 0.6.0, issue: 293}
   route_signature:                      {since: 0.6.0, issue: 293}
