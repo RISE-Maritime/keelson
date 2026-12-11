@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package keelson.interfaces.emergency_stop;
+
+import "EmergencyStopState.proto";
+
+// Emergency stop of every executor on an entity.
+//
+// Every executor that drives equipment serves this interface. A stopper calls
+// `stop` on a wildcard responder,
+//
+//   {base_path}/@v0/{entity_id}/@rpc/emergency_stop/v1/stop/**
+//
+// with QueryTarget.ALL and ConsolidationMode.NONE (protocol-specification.md
+// §3.7), and gets one reply per executor. The interface's liveliness tokens
+// list the executors that should have answered.
+//
+// Rules (protocols/emergency_stop.yaml):
+// - Anyone may stop. There is no gate and no supervisor in the path.
+// - `stop` latches at once, then the executor cuts its outputs (propulsion
+//   off, every connection made by an act removed, every standing order
+//   ended). While latched the executor refuses every act with
+//   ErrorResponse INVALID_STATE; reads are still served.
+// - Every `stop` runs the cut, also while latched: stopping again is how a
+//   stopper retries a cut that did not take. A `stop` while latched keeps the
+//   latch and records its request_id as the latched STOP.
+// - An empty request_id is refused with ErrorResponse INVALID_ARGUMENT and
+//   latches nothing.
+// - The executor also gates its output path on the latch, so nothing reaches
+//   the equipment after a STOP, even from a call accepted just before it.
+// - `reset` clears the latch only if it names the latched STOP; otherwise
+//   ErrorResponse INVALID_STATE. A reset while clear succeeds and changes
+//   nothing. Connections made by an act and standing orders are not
+//   restored: whoever drives must reconnect, or order again. Connections
+//   made by deployment config stay through the stop, held back by the
+//   output gate, and act again after the reset.
+// - An executor with a control config (protocols/control_ownership.yaml)
+//   accepts `reset` only from callers on its `may_reset` list, and refuses
+//   others with ErrorResponse PERMISSION_DENIED. `stop` is never restricted.
+// - The latch is not kept across an executor restart.
+//
+// Both procedures reply with the executor's state after the call, which it
+// also publishes on `emergency_stop_state/{source_id}`. `stop` replies after
+// the cut, so a stopper SHOULD wait at least 5 s for replies.
+
+message StopRequest {
+  // Chosen by the caller, non-empty. Unique per STOP.
+  string request_id = 1;
+}
+
+message ResetRequest {
+  // The request_id of the STOP being cleared.
+  string request_id = 1;
+}
+
+service EmergencyStop {
+  rpc stop(StopRequest) returns (keelson.EmergencyStopState);
+  rpc reset(ResetRequest) returns (keelson.EmergencyStopState);
+}

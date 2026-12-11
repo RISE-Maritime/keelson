@@ -128,7 +128,7 @@ is fanned out per subsystem under `<--source-id>/<sensor>` (e.g.
 | `ned_velocity_mps` | `keelson.Decomposed3DVector` | `GLOBAL_POSITION_INT` | `--source-id` |
 | `speed_over_ground_knots` | `keelson.TimestampedFloat` | `VFR_HUD` | `--source-id` |
 | `climb_rate_mps` | `keelson.TimestampedFloat` | `VFR_HUD` | `--source-id` |
-| `autopilot_throttle_pct` | `keelson.TimestampedFloat` | `VFR_HUD` | `--source-id` |
+| `engine_throttle_pct_setpoint` | `keelson.TimestampedFloat` | `VFR_HUD` | `--source-id` |
 | `location_fix_quality` | `keelson.LocationFixQuality` | `GPS_RAW_INT` | `--source-id` |
 | `location_fix_satellites_visible` | `keelson.TimestampedInt` | `GPS_RAW_INT` | `--source-id` |
 | `location_fix_hdop` | `keelson.TimestampedFloat` | `GPS_RAW_INT` | `--source-id` |
@@ -141,12 +141,17 @@ is fanned out per subsystem under `<--source-id>/<sensor>` (e.g.
 | `linear_acceleration_mpss` | `keelson.Decomposed3DVector` | `RAW_IMU`, `SCALED_IMU` (1/2/3) | `--source-id` |
 | `angular_velocity_radps` | `keelson.Decomposed3DVector` | `RAW_IMU`, `SCALED_IMU` (1/2/3) | `--source-id` |
 | `magnetic_field_gauss` | `keelson.Decomposed3DVector` | `RAW_IMU`, `SCALED_IMU` (1/2/3) | `--source-id` |
+| <a id="vibration_mpss">`vibration_mpss`</a> | `keelson.Decomposed3DVector` | `VIBRATION` | `--source-id` |
+| <a id="accelerometer_clipping_count">`accelerometer_clipping_count`</a> | `keelson.TimestampedInt` | `VIBRATION` | `<--source-id>/<instance>` (0, 1, 2) |
 | `battery_voltage_v` | `keelson.TimestampedFloat` | `BATTERY_STATUS` | `--source-id` |
 | `battery_current_a` | `keelson.TimestampedFloat` | `BATTERY_STATUS` | `--source-id` |
 | `battery_state_of_charge_pct` | `keelson.TimestampedFloat` | `BATTERY_STATUS` | `--source-id` |
 | `battery_temperature_celsius` | `keelson.TimestampedFloat` | `BATTERY_STATUS` | `--source-id` |
 | <a id="navigation_target">`navigation_target`</a> | `foxglove.LocationFix` | `POSITION_TARGET_GLOBAL_INT` | `--source-id` |
 | <a id="current_mission_item">`current_mission_item`</a> | `keelson.CurrentMissionItem` | `MISSION_CURRENT` + cached mission | `--source-id` |
+| <a id="cross_track_distance_m">`cross_track_distance_m`</a> | `keelson.TimestampedFloat` | `NAV_CONTROLLER_OUTPUT` (`xtrack_error`, negated) | `--source-id` |
+| <a id="waypoint_distance_m">`waypoint_distance_m`</a> | `keelson.TimestampedFloat` | `NAV_CONTROLLER_OUTPUT` (`wp_dist`) | `--source-id` |
+| <a id="waypoint_bearing_north_deg">`waypoint_bearing_north_deg`</a> | `keelson.TimestampedFloat` | `NAV_CONTROLLER_OUTPUT` (`target_bearing`) | `--source-id` |
 | <a id="fence_enabled">`fence_enabled`</a> | `keelson.TimestampedBool` | `SYS_STATUS` | `--source-id` |
 | <a id="sensor_status">`sensor_status`</a> | `keelson.SensorStatus` | `SYS_STATUS` | `<--source-id>/<sensor>` |
 
@@ -178,9 +183,34 @@ the autopilot supplies the underlying state:
   session, and nothing is published when the autopilot's reported mission
   length (`MISSION_CURRENT.total`, on firmware that sends it) or seq disagrees
   with the cache — e.g. after another GCS changed the mission behind the
-  connector's back. A `download_mission` call refreshes the cache and resumes
+  connector's back. `total` excludes a home item the autopilot keeps in the
+  mission, so on ArduPilot (home at item 0) it is the cached length minus one;
+  the connector reads which convention applies from the autopilot's `HEARTBEAT`. A `download_mission` call refreshes the cache and resumes
   publication. `MISSION_CURRENT` streams in ArduPilot's default
   `EXTENDED_STATUS` set, so no extra `set_message_interval` is needed.
+- **`cross_track_distance_m`, `waypoint_distance_m`,
+  `waypoint_bearing_north_deg`** — the **autopilot's own mission progress**,
+  from `NAV_CONTROLLER_OUTPUT`: the cross-track distance from the active leg,
+  the distance to the active waypoint, and the bearing to it from true north
+  (0–360). These are the authoritative values; prefer them to recomputing the
+  same from position and the route. They pair with `RouteExecution.xtd_m`,
+  `distance_to_next_waypoint_m` and `bearing_to_next_deg`.
+  - **Sign.** `cross_track_distance_m` is **+starboard / −port**, keelson's
+    convention. ArduPilot's `xtrack_error` is the opposite (+port), measured in
+    SITL on a deliberate overshoot, so the connector negates it.
+  - **ArduPilot only.** The sign on PX4 has not been checked.
+  - **Only with a waypoint.** ArduPilot streams the message in its navigating
+    modes and sends nothing in HOLD or MANUAL. With no waypoint (GUIDED before
+    a target is set, or steering by heading) it sends all three values as
+    zero, which is not published. Silence on these subjects therefore means
+    "no waypoint", not a fault.
+  - **Not in CIRCLE**, where the values describe the circle instead: an
+    unsigned distance to it, and the distance and bearing to its centre. A
+    *mission* step that loiters for a number of turns does the same in AUTO
+    and **is** published: ignore the three subjects during such a step.
+  - In LOITER the distance is to the hold point and the cross-track is 0.
+  - `nav_bearing` is deliberately not published: it is the heading the
+    controller commands, not a bearing to the waypoint.
 - **`fence_enabled`** — whether the geofence is **currently being enforced**,
   surfaced from the `MAV_SYS_STATUS_GEOFENCE` bit of `SYS_STATUS` (the real
   autopilot state, *not* an echo of the last `enable_geofence` RPC). It
@@ -189,6 +219,15 @@ the autopilot supplies the underlying state:
   when a fence subsystem is present** (the `present` bit), so its absence means
   "no fence configured" while a `False` value means "configured but not
   enforcing".
+- **`vibration_mpss`, `accelerometer_clipping_count`** — ArduPilot's
+  **vibration levels** (the standard deviation of the high-passed accelerometer
+  signal per body axis, m/s²) and each accelerometer's **cumulative clipping
+  count**, one stream per instance under `<--source-id>/0`, `/1`, `/2`. The
+  inputs behind a "vibration too high" EKF warning. `VIBRATION` streams in
+  ArduPilot's default set, so no `set_message_interval` is needed. PX4 fills
+  the level fields with other metrics, so `vibration_mpss` is published only
+  when the component's `HEARTBEAT` reports ArduPilot; the clipping counts are
+  published for both.
 - **`sensor_status`** — per-subsystem health from the `SYS_STATUS`
   present/enabled/health bitmasks, **fanned out by `source_id` suffix**: one
   publish per *present* subsystem under `<--source-id>/<sensor>`. The curated
@@ -216,6 +255,18 @@ arriving slower than you need.
 from `GPS_RAW_INT`). They have different latency and reliability
 characteristics; consumers usually want the EKF-fused one. The raw fix is
 exposed for diagnostics and for the GPS-injection round-trip case.
+
+They are also measured at different places, and `LocationFix.frame_id` says
+where (protocol specification §2.2.1 "Where a fix is measured"). The EKF
+estimate is at the vehicle's body origin; set its frame with `--frame-id`. The
+raw fix is at the GNSS antenna; set its frame with `--gps-raw-frame-id`. Both
+flags name frames in the platform's `frame_transforms`. An empty value means
+the frame is unknown.
+
+**Wire compatibility.** The default `frame_id` for `location_fix` and
+`navigation_target` was `"wgs84"`. It is now empty. Consumers that matched
+that literal should use the existing WGS84 coordinate semantics and treat an
+empty frame as unknown.
 
 ---
 
@@ -337,8 +388,74 @@ invocation before the new one is declared.
 
 | Field | Purpose |
 | --- | --- |
-| `min_interval_s` | Minimum interval between `RC_CHANNELS_OVERRIDE` emissions in seconds. Caps the wire rate when both axes update at the same producer cadence (default 0 = emit on every arrival). |
-| `max_axis_age_s` | If any mapped axis's last sample is older than this (wall clock), skip the emission. Lets the autopilot's RC override stream go silent and trip its failsafe when a producer dies. Default 0 = no staleness check. |
+| `min_interval_s` | Minimum interval between `RC_CHANNELS_OVERRIDE` emissions in seconds. Caps the wire rate when both axes update at the same producer cadence (default 0 = emit on every arrival). Ignored with `--control-config`. |
+| `max_axis_age_s` | If any mapped axis's last sample is older than this (wall clock), skip the emission. Lets the autopilot's RC override stream go silent and trip its failsafe when a producer dies. Default 0 = no staleness check. Ignored with `--control-config`. |
+
+### Control ownership (`--control-config`)
+
+With `--control-config <yaml>` the connector keeps and enforces who
+controls it (`protocols/control_ownership.yaml`). Without it, everything
+above holds unchanged: any caller may set the mapping.
+
+- **Owner only.** Only the owner of the group that lists
+  `vehicle_control/v1/set_control_mapping` may call it, and every other
+  procedure the config lists under a group is refused to anyone but that
+  group's owner (`ErrorResponse` `PERMISSION_DENIED`). Callers name
+  themselves with the `caller` attachment (`{entity_id}/{source_id}`,
+  protocol-specification.md §3.8).
+- **Moving control.** `control_ownership/v1` (`request`, `decline`,
+  `cancel`, `release`, `allow_takeover`, `take`) on
+  `{realm}/@v0/{entity_id}/@rpc/control_ownership/v1/{procedure}/{source_id}`.
+  A transfer carries the new owner's `ControlAxisMapping`: the new
+  subscribers are declared, then swapped in for the old ones in one step;
+  a sample still queued for an old subscriber is dropped. A fresh
+  connection holds the previous output until its first sample (within
+  `stale_after_s`), so a handover has no gap.
+- **Exact streams.** Every axis must name an exact `subject`, `source_id`
+  and (if given) `entity_id`; an empty or wildcard one is
+  `INVALID_ARGUMENT`. `min_interval_s` and `max_axis_age_s` are ignored, and
+  `get_control_mapping` reports them unset.
+- **Fixed-rate emission.** `RC_CHANNELS_OVERRIDE` is sent every 0.1 s, not
+  per sample. A live axis follows its stream; a stale axis (no sample for
+  its `stale_after_s`) applies `on_stale`: `hold` repeats the last output,
+  `neutral` drives to 1500 µs. Every change is limited by `slew_pct_per_s`.
+  An axis with nothing connected releases its channel (0); when nothing is
+  connected at all, one all-zero frame is sent, then nothing.
+- **Fallback.** A connected axis silent for `fallback.after_s` passes the
+  group to its fallback owner and mapping, or to nobody.
+- **Emergency stop.** STOP removes the connections made by acts through
+  the ownership (owners stay); the fallback mapping, held by the fallback
+  owner, is config and stays, blocked by the output gate until the reset.
+  `reset` is accepted only from callers on `may_reset`. Neither
+  `emergency_stop/v1` nor the deprecated `vehicle_lifecycle/v1/emergency_stop`
+  can be gated, whatever a group's wildcard says.
+- **Not gated by the example.** `mavlink_command/v1/send_command_long` and
+  the `vehicle_param/v1` writes can arm, change modes and change limits;
+  list them under the group if only the owner should call them.
+- **State.** `control_ownership/{source_id}/{group}` (every change and every
+  5 s) and `control_ownership_event/{source_id}`.
+
+The connector drives one RC override, so every axis must sit in one group,
+and that group must list `vehicle_control/v1/set_control_mapping`; the
+connector refuses to start otherwise. Example:
+
+```yaml
+control:
+  ranks: [sv-aurora/bridge, [roc-gbg, roc-sth], sv-aurora/nav]
+  may_reset: [sv-aurora/bridge, roc-gbg]
+  groups:
+    motion:
+      axes:
+        steering: {on_stale: neutral, stale_after_s: 0.5, slew_pct_per_s: 40}
+        throttle: {on_stale: neutral, stale_after_s: 0.5, slew_pct_per_s: 20}
+      procedures: [vehicle_control/v1/set_control_mapping, vehicle_navigation/v1/*,
+                   vehicle_mission/v1/upload_mission, vehicle_mission/v1/clear_mission,
+                   vehicle_mission/v1/set_current_waypoint,
+                   vehicle_lifecycle/v1/arm, vehicle_lifecycle/v1/set_mode]
+      fallback: {after_s: 2.0, owner: none}
+    limits:
+      procedures: [vehicle_geofence/v1/*]
+```
 
 ---
 
@@ -558,7 +675,10 @@ connector understood the request and asked the autopilot" → typed response;
 | `VehicleNavigation` | `vehicle_navigation/v1` | `set_steering_order` | `SetSteeringOrderRequest` → `SetSteeringOrderResponse` |
 | `VehicleLifecycle` | `vehicle_lifecycle/v1` | `arm` | `ArmRequest` → `ArmResponse` |
 | `VehicleLifecycle` | `vehicle_lifecycle/v1` | `set_mode` | `SetModeRequest` → `SetModeResponse` (adds `mode_actual`) |
-| `VehicleLifecycle` | `vehicle_lifecycle/v1` | `emergency_stop` | `EmergencyStopRequest` → `EmergencyStopResponse` |
+| `VehicleLifecycle` | `vehicle_lifecycle/v1` | `emergency_stop` | `EmergencyStopRequest` → `EmergencyStopResponse` (legacy; latches, see below) |
+| `EmergencyStop` | `emergency_stop/v1` | `stop` | `StopRequest` → `EmergencyStopState` |
+| `EmergencyStop` | `emergency_stop/v1` | `reset` | `ResetRequest` → `EmergencyStopState` |
+| `ControlOwnership` | `control_ownership/v1` | `request`, `decline`, `cancel`, `release`, `allow_takeover`, `take` | → `ControlOwnershipState` (only with `--control-config`) |
 | `VehicleLifecycle` | `vehicle_lifecycle/v1` | `save_params` | `SaveParamsRequest` → `SaveParamsResponse` |
 | `VehicleMission` | `vehicle_mission/v1` | `upload_mission` | `Mission` → `MissionUploadResponse` |
 | `VehicleMission` | `vehicle_mission/v1` | `download_mission` | `google.protobuf.Empty` → `Mission` |
@@ -661,7 +781,28 @@ socket; RPC handlers cannot stall telemetry.
   `MAV_CMD_DO_FLIGHTTERMINATION`. The connector picks the mapping from the
   vehicle's `MAV_TYPE`, captured from its first HEARTBEAT — so on
   rover/boat the RPC actually stops the vehicle instead of returning a
-  silent `UNSUPPORTED`.
+  silent `UNSUPPORTED`. **Deprecated:** it feeds the same latch as
+  `emergency_stop/v1` (keeping an already latched `request_id`) and will be
+  removed once callers have moved to `emergency_stop/v1`.
+- **`emergency_stop/v1` `stop` / `reset`** — the latch
+  (`protocols/emergency_stop.yaml`). `stop` drops every control-axis
+  connection, then cuts the outputs as above, retrying up to 3 times (1 s
+  ACK wait each) and logging an error if the autopilot never accepts. On
+  rover/boat it then switches to `HOLD`, so a mission or target accepted
+  before the stop does not resume after reset and arming; the mission stays
+  stored, and selecting `AUTO` resumes it. An unconfirmed `HOLD` is logged as
+  an error. Every
+  `stop` cuts again, also while latched, so stopping again retries. While
+  latched no `RC_CHANNELS_OVERRIDE` is sent, whatever mapping exists. While latched every procedure
+  except `get_param`, `list_params`, `download_mission`,
+  `get_control_mapping` and the legacy `emergency_stop` is refused with
+  `ErrorResponse` `INVALID_STATE`. `reset` must name the latched
+  `request_id`; control mappings are not restored. Injection mappings from
+  `--injection-config` are deployment config: a stop leaves them in place. The state is published on
+  `emergency_stop_state/{source_id}` on every change and every 5 s. A stopper
+  calls `stop` on `.../@rpc/emergency_stop/v1/stop/**` with
+  `QueryTarget.ALL` to reach every executor at once, and waits at least 5 s
+  for replies.
 - **`save_params`** — persists in-memory params to non-volatile storage.
   Maps onto `MAV_CMD_PREFLIGHT_STORAGE`. **No-op on ArduPilot:** ArduPilot
   persists every `set_param` write to storage immediately, so the bulk
