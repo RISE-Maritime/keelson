@@ -1,9 +1,16 @@
 # Running a Zenoh router for keelson
 
-keelson is a set of conventions on top of [Zenoh](https://zenoh.io). Every
-deployment needs at least one Zenoh **router**: the process that connects the
-connectors, processors and user interfaces to each other. This page sets one
-up from scratch and explains what each part is for.
+keelson is a set of conventions on top of [Zenoh](https://zenoh.io). Most
+deployments need a Zenoh **router**: the process that connects the connectors,
+processors and user interfaces to each other. This page sets one up from
+scratch and explains what each part is for.
+
+!!! warning "The router as set up here has no access control"
+
+    Anyone who can reach its ports can read everything on the bus, publish on
+    it, and command the vessels connected to it. Keep it on a trusted network or
+    VPN, never on the open internet. For TLS and access control, see Zenoh's
+    [manual](https://zenoh.io/docs/manual/access-control/).
 
 ## Do you need a router?
 
@@ -29,7 +36,7 @@ The official image runs `zenohd`:
 
 ```bash
 docker run -d --name zenoh-router \
-  -p 7447:7447 -p 8000:8000 \
+  -p 7447:7447 -p 127.0.0.1:8000:8000 \
   eclipse/zenoh:<version> \
   --rest-http-port=8000
 ```
@@ -40,7 +47,8 @@ docker run -d --name zenoh-router \
   guaranteed to talk to each other, and the plugins below must match the router
   exactly.
 - **7447** is the port clients connect to. **8000** is Zenoh's REST API, handy
-  for checking the router (below).
+  for checking the router (below). It accepts writes without a login, so it is
+  published on this machine only.
 - To run `zenohd` without Docker, see Zenoh's
   [installation guide](https://zenoh.io/docs/getting-started/installation/).
 
@@ -80,7 +88,7 @@ connects to. It is not in the image; you add it:
 
 ```bash
 docker run -d --name zenoh-router \
-  -p 7447:7447 -p 8000:8000 -p 10000:10000 \
+  -p 7447:7447 -p 127.0.0.1:8000:8000 -p 10000:10000 \
   -v "$PWD/zenoh_plugins:/root/.zenoh" \
   eclipse/zenoh:<version> \
   --rest-http-port=8000 \
@@ -96,8 +104,8 @@ A browser client then connects to `ws://<router host>:10000`.
 
 ## Stored subjects: the storage plugin
 
-Some subjects are meant to be stored: `messages/subject_keys.yaml` and each
-protocol's key rows say which, with `storage: latest`. A router stores them
+Some subjects are meant to be stored: each protocol's key rows say which, with
+`storage: latest`. A router stores them
 through its `storage_manager` plugin: one **storage** per key expression,
 kept in a **volume**.
 
@@ -146,7 +154,7 @@ services:
     restart: unless-stopped
     ports:
       - "7447:7447"    # clients
-      - "8000:8000"    # REST
+      - "127.0.0.1:8000:8000"  # REST, from this machine only
       - "10000:10000"  # WebSocket, for browsers
     environment:
       - RUST_LOG=info
