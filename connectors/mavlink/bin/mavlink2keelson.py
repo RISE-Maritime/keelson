@@ -67,6 +67,7 @@ from keelson.interfaces.VehicleNavigation_pb2 import (
     SetCruiseSpeedResponse,
     SetSteeringOrderRequest,
     SetSteeringOrderResponse,
+    SpeedFrame,
 )
 from keelson.interfaces.VehicleLifecycle_pb2 import (
     ArmRequest,
@@ -326,9 +327,11 @@ def enclose_from_location_fix(
     altitude: Optional[float] = None,
     h_acc_m: Optional[float] = None,
     v_acc_m: Optional[float] = None,
-    frame_id: str = "wgs84",
+    frame_id: str = "",
     timestamp: Optional[int] = None,
 ) -> bytes:
+    # Name the measurement frame in frame_transforms. Empty means unknown
+    # (spec §2.2.1, "Where a fix is measured").
     payload = LocationFix()
     payload.timestamp.FromNanoseconds(timestamp or time.time_ns())
     payload.frame_id = frame_id
@@ -454,6 +457,16 @@ _MAV_STATE_TO_VEHICLE_STATE = {
 }
 
 
+# The MAV_AUTOPILOT each autopilot component reports in its HEARTBEAT, keyed by
+# (system, component), for mappers whose message means different things on
+# different firmware. Written and read only on the recv thread, by dispatch().
+_AUTOPILOT_BY_COMPONENT: dict[Tuple[int, int], int] = {}
+
+
+def _component_of(msg) -> Tuple[int, int]:
+    return msg.get_srcSystem(), msg.get_srcComponent()
+
+
 def map_heartbeat(msg, ts: int) -> Mapping:
     # Only the autopilot's HEARTBEAT defines the vehicle's mode / armed state.
     # Other components on the same system (a GCS, companion computer, gimbal,
@@ -466,6 +479,7 @@ def map_heartbeat(msg, ts: int) -> Mapping:
     # _wait_boot_heartbeat() uses to pick the autopilot out of a shared system.
     if msg.autopilot == mavlink_dialect.MAV_AUTOPILOT_INVALID:
         return
+    _AUTOPILOT_BY_COMPONENT[_component_of(msg)] = msg.autopilot
     mode_name = mavutil.mode_string_v10(msg)
     armed = bool(msg.base_mode & mavlink_dialect.MAV_MODE_FLAG_SAFETY_ARMED)
     state = _MAV_STATE_TO_VEHICLE_STATE.get(
@@ -537,12 +551,18 @@ def map_sys_status(msg, ts: int) -> Mapping:
         yield "sensor_status", f"/{suffix}", enclose_from_sensor_status(mode, ts)
 
 
-def map_global_position_int(msg, ts: int) -> Mapping:
+def map_global_position_int(msg, ts: int, frame_id: str = "") -> Mapping:
+    # The EKF estimate, already at the vehicle's body origin: its frame is
+    # the body frame (--frame-id), not the antenna's.
     lat = msg.lat / 1e7
     lon = msg.lon / 1e7
     alt_msl_m = msg.alt / 1000.0
     yield "location_fix", "", enclose_from_location_fix(
-        latitude=lat, longitude=lon, altitude=alt_msl_m, timestamp=ts
+        latitude=lat,
+        longitude=lon,
+        altitude=alt_msl_m,
+        frame_id=frame_id,
+        timestamp=ts,
     )
     yield "altitude_above_msl_m", "", enclose_from_float(alt_msl_m, timestamp=ts)
     if msg.hdg != 65535:  # UINT16_MAX = unknown
@@ -563,12 +583,15 @@ def map_vfr_hud(msg, ts: int) -> Mapping:
         msg.groundspeed * 1.94384, timestamp=ts
     )
     yield "climb_rate_mps", "", enclose_from_float(msg.climb, timestamp=ts)
-    yield "autopilot_throttle_pct", "", enclose_from_float(
+    # The autopilot's throttle output: the engine's reference, held by the
+    # autopilot, so a setpoint (subjects.yaml), not a measurement.
+    yield "engine_throttle_pct_setpoint", "", enclose_from_float(
         float(msg.throttle), timestamp=ts
     )
 
 
-def map_gps_raw_int(msg, ts: int) -> Mapping:
+def map_gps_raw_int(msg, ts: int, frame_id: str = "") -> Mapping:
+    # The raw receiver fix, measured at the antenna (--gps-raw-frame-id).
     lat = msg.lat / 1e7
     lon = msg.lon / 1e7
     alt_m = msg.alt / 1000.0
@@ -580,6 +603,7 @@ def map_gps_raw_int(msg, ts: int) -> Mapping:
         altitude=alt_m,
         h_acc_m=h_acc,
         v_acc_m=v_acc,
+        frame_id=frame_id,
         timestamp=ts,
     )
     fix_type, pos_type, rtk_status = _MAVLINK_GPS_FIX_TYPE_TO_QUALITY.get(
@@ -664,6 +688,38 @@ def map_raw_imu(msg, ts: int) -> Mapping:
         frame_id="body",
         timestamp=ts,
     )
+
+
+def map_vibration(msg, ts: int) -> Mapping:
+    # VIBRATION: ArduPilot's vibration levels (the standard deviation of the
+    # high-passed accelerometer signal, m/s^2, per body axis) and each
+    # accelerometer's cumulative clipping count -- the inputs behind a
+    # "vibration too high" EKF warning. Streams in ArduPilot's default set
+    # (SITL: as often as RAW_IMU, with nobody asking). Ported from the
+    # standalone keelson-connector-mavlink, which published it whole as an
+    # experimental payload (keelson #247).
+    #
+    # The levels are published for ArduPilot only. PX4 fills the same fields
+    # "not to mavlink spec" (its VIBRATION.hpp): x and y are gyro metrics, so
+    # they are not a body-axis acceleration vector. Until the component's
+    # HEARTBEAT says which firmware it is, they are not published either.
+    if (
+        _AUTOPILOT_BY_COMPONENT.get(_component_of(msg))
+        == mavlink_dialect.MAV_AUTOPILOT_ARDUPILOTMEGA
+    ):
+        yield "vibration_mpss", "", enclose_from_decomposed_vector(
+            x=msg.vibration_x,
+            y=msg.vibration_y,
+            z=msg.vibration_z,
+            frame_id="body",
+            timestamp=ts,
+        )
+    # One stream per accelerometer instance: the instance is the last chunk of
+    # source_id (protocol-specification.md section 2.1.2).
+    for instance, count in enumerate((msg.clipping_0, msg.clipping_1, msg.clipping_2)):
+        yield "accelerometer_clipping_count", f"/{instance}", enclose_from_integer(
+            int(count), timestamp=ts
+        )
 
 
 def map_scaled_imu(msg, ts: int) -> Mapping:
@@ -805,6 +861,7 @@ MESSAGE_HANDLERS: dict[str, Callable[..., Mapping]] = {
     "SCALED_IMU": map_scaled_imu,
     "SCALED_IMU2": map_scaled_imu,
     "SCALED_IMU3": map_scaled_imu,
+    "VIBRATION": map_vibration,
     "BATTERY_STATUS": map_battery_status,
     "POSITION_TARGET_GLOBAL_INT": map_position_target_global_int,
     "MISSION_CURRENT": map_mission_current,
@@ -826,7 +883,7 @@ MAVLINK_SUPPORTED_SUBJECTS = (
     "ned_velocity_mps",
     "speed_over_ground_knots",
     "climb_rate_mps",
-    "autopilot_throttle_pct",
+    "engine_throttle_pct_setpoint",
     "location_fix_quality",
     "location_fix_satellites_visible",
     "location_fix_hdop",
@@ -845,6 +902,8 @@ MAVLINK_SUPPORTED_SUBJECTS = (
     "linear_acceleration_mpss",
     "angular_velocity_radps",
     "magnetic_field_gauss",
+    "vibration_mpss",
+    "accelerometer_clipping_count",
     "battery_voltage_v",
     "battery_current_a",
     "battery_state_of_charge_pct",
@@ -874,6 +933,20 @@ def _get_or_create_publisher(
         PUBLISHERS[cache_key] = pub
         logger.info("Declared publisher: %s", key_expr)
     return pub
+
+
+def set_location_fix_frames(fused: str = "", gps_raw: str = "") -> None:
+    """Bind the sensor frame of each location_fix stream (spec §2.2.1).
+
+    ``fused`` is the frame of the unsuffixed GLOBAL_POSITION_INT fix (the
+    EKF's body origin), ``gps_raw`` that of ``/gps_raw`` (the antenna).
+    An empty value indicates an unknown frame."""
+    MESSAGE_HANDLERS["GLOBAL_POSITION_INT"] = functools.partial(
+        map_global_position_int, frame_id=fused
+    )
+    MESSAGE_HANDLERS["GPS_RAW_INT"] = functools.partial(
+        map_gps_raw_int, frame_id=gps_raw
+    )
 
 
 def dispatch(
@@ -1212,6 +1285,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Base source ID (some subjects are suffixed, e.g. '/gps_raw')",
     )
 
+    parser.add_argument(
+        "--frame-id",
+        default="",
+        help=(
+            "Frame of the unsuffixed location_fix (GLOBAL_POSITION_INT, "
+            "the EKF estimate at the body origin): a frame from the "
+            "platform's frame_transforms. Empty = unknown."
+        ),
+    )
+    parser.add_argument(
+        "--gps-raw-frame-id",
+        default="",
+        help=(
+            "Sensor frame of location_fix/<source-id>/gps_raw (GPS_RAW_INT, "
+            "measured at the antenna): a child_frame_id from the platform's "
+            "frame_transforms. Empty = unknown."
+        ),
+    )
     parser.add_argument(
         "--mavlink-url",
         required=True,
@@ -3557,6 +3648,17 @@ def _observe_position_target(
 def _handle_set_cruise_speed(mav, args, op: RpcOp, target_component: int) -> None:
     req = SetCruiseSpeedRequest()
     req.ParseFromString(op.request_bytes)
+    if req.speed_frame != SpeedFrame.SPEED_FRAME_OVER_GROUND:
+        # ArduPilot Rover holds a ground speed (GPS or wheel encoders); it
+        # has no water-speed loop to hand a through-water order to.
+        op.query.reply(
+            op.reply_key,
+            SetCruiseSpeedResponse(
+                result=CommandResult.COMMAND_RESULT_UNSUPPORTED,
+                detail="ArduPilot holds ground speed only",
+            ).SerializeToString(),
+        )
+        return
     cmd = mavlink_dialect.MAV_CMD_DO_CHANGE_SPEED
     _send_command_long(
         mav,
@@ -4049,6 +4151,8 @@ def run(args: argparse.Namespace) -> int:
     # Set True when the link-loss watchdog trips on a non-tlog URL, so run()
     # returns non-zero and a process supervisor restarts the connector.
     link_lost = False
+
+    set_location_fix_frames(args.frame_id, args.gps_raw_frame_id)
 
     conf = create_zenoh_config(
         mode=args.mode,

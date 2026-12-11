@@ -308,7 +308,19 @@ class TestGlobalPositionInt:
         assert fix.latitude == pytest.approx(57.578, rel=1e-6)
         assert fix.longitude == pytest.approx(11.95, rel=1e-6)
         assert fix.altitude == pytest.approx(12.345, rel=1e-6)
-        assert fix.frame_id == "wgs84"
+        # frame_id is a sensor frame, never a datum (spec §2.2.1): unknown
+        # unless --frame-id says where the fix is measured.
+        assert fix.frame_id == ""
+
+    def test_location_fix_carries_the_configured_frame(self):
+        out = dict(
+            (s, env)
+            for s, _, env in mk.map_global_position_int(
+                _build_global_position(), TS, frame_id="usv/base_link"
+            )
+        )
+        _, fix = _decode(out["location_fix"], LocationFix)
+        assert fix.frame_id == "usv/base_link"
 
     def test_heading_skipped_when_unknown(self):
         # hdg = 65535 means unknown.
@@ -361,7 +373,7 @@ class TestVfrHud:
         assert sog.value == pytest.approx(2.5 * 1.94384, rel=1e-4)
         _, climb = _decode(out["climb_rate_mps"], TimestampedFloat)
         assert climb.value == pytest.approx(0.5)
-        _, thr = _decode(out["autopilot_throttle_pct"], TimestampedFloat)
+        _, thr = _decode(out["engine_throttle_pct_setpoint"], TimestampedFloat)
         assert thr.value == pytest.approx(42.0)
 
 
@@ -435,6 +447,21 @@ class TestGpsRawInt:
         out = list(mk.map_gps_raw_int(self._build(cog=65535), TS))
         subjects = [s for s, _, _ in out]
         assert "course_over_ground_deg" not in subjects
+
+    def test_location_fix_frame_is_empty_unless_configured(self):
+        d = {s: env for s, _, env in mk.map_gps_raw_int(self._build(), TS)}
+        _, fix = _decode(d["location_fix"], LocationFix)
+        assert fix.frame_id == ""
+
+    def test_location_fix_carries_the_antenna_frame(self):
+        d = {
+            s: env
+            for s, _, env in mk.map_gps_raw_int(
+                self._build(), TS, frame_id="usv/gnss_aft"
+            )
+        }
+        _, fix = _decode(d["location_fix"], LocationFix)
+        assert fix.frame_id == "usv/gnss_aft"
 
 
 # ---------------------------------------------------------------------------
@@ -571,7 +598,8 @@ class TestPositionTargetGlobalInt:
         _, fix = _decode(out["navigation_target"], LocationFix)
         assert fix.latitude == pytest.approx(57.578, rel=1e-6)
         assert fix.longitude == pytest.approx(11.95, rel=1e-6)
-        assert fix.frame_id == "wgs84"
+        # A target is not measured at any sensor: no frame.
+        assert fix.frame_id == ""
         # Altitude is intentionally not published (frame-dependent, and
         # meaningless for a surface vessel) — left at the proto default.
         assert fix.altitude == 0.0
@@ -610,6 +638,39 @@ class TestDispatchTable:
         published = mk.dispatch(msg, _FakeSession(), "r", "e", "s")
         assert published == 0
 
+    def test_set_location_fix_frames_binds_each_stream(self):
+        # Through the dispatch table, as the recv loop calls it: the fused fix
+        # gets --frame-id, /gps_raw gets --gps-raw-frame-id.
+        saved = dict(mk.MESSAGE_HANDLERS)
+        try:
+            mk.set_location_fix_frames("usv/base_link", "usv/gnss_aft")
+            fused = dict(
+                (s, env)
+                for s, _, env in mk.MESSAGE_HANDLERS["GLOBAL_POSITION_INT"](
+                    _build_global_position(), TS
+                )
+            )
+            raw = dict(
+                (s, env)
+                for s, _, env in mk.MESSAGE_HANDLERS["GPS_RAW_INT"](
+                    TestGpsRawInt()._build(), TS
+                )
+            )
+        finally:
+            mk.MESSAGE_HANDLERS.clear()
+            mk.MESSAGE_HANDLERS.update(saved)
+        assert _decode(fused["location_fix"], LocationFix)[1].frame_id == (
+            "usv/base_link"
+        )
+        assert _decode(raw["location_fix"], LocationFix)[1].frame_id == "usv/gnss_aft"
+
+    def test_frame_flags_default_to_empty(self):
+        args = mk.build_arg_parser().parse_args(
+            ["-r", "r", "-e", "e", "-s", "s", "--mavlink-url", "udpin:0.0.0.0:1"]
+            + ["--target-system", "1"]
+        )
+        assert (args.frame_id, args.gps_raw_frame_id) == ("", "")
+
     def test_handler_keys_match_real_mavlink_message_names(self):
         # Each key in the dispatch table must be a real MAVLink message name.
         dialect_names = {
@@ -632,6 +693,83 @@ def _make_mission(n: int) -> Mission:
         item.waypoint.position.latitude_deg = 57.0 + i
         item.waypoint.position.longitude_deg = 11.0 + i
     return mission
+
+
+# ---------------------------------------------------------------------------
+# VIBRATION -> vibration_mpss / accelerometer_clipping_count (keelson #247)
+# ---------------------------------------------------------------------------
+
+
+class TestMapVibration:
+    @pytest.fixture(autouse=True)
+    def _no_known_autopilots(self, monkeypatch):
+        monkeypatch.setattr(mk, "_AUTOPILOT_BY_COMPONENT", {})
+
+    @staticmethod
+    def _from(msg, component=1):
+        msg._header.srcSystem, msg._header.srcComponent = 1, component
+        return msg
+
+    def _hear(self, autopilot, component=1):
+        list(
+            mk.map_heartbeat(
+                self._from(_build_heartbeat(autopilot=autopilot), component), TS
+            )
+        )
+
+    def _subjects(self, component=1):
+        out = mk.map_vibration(self._from(self._build(), component), TS)
+        return [subject for subject, _, _ in out]
+
+    def _build(self):
+        return m.MAVLink_vibration_message(
+            time_usec=14041881,
+            vibration_x=0.0030,
+            vibration_y=0.0029,
+            vibration_z=0.0027,
+            clipping_0=0,
+            clipping_1=4,
+            clipping_2=17,
+        )
+
+    def test_publishes_the_level_vector_and_one_clipping_count_per_accelerometer(self):
+        self._hear(m.MAV_AUTOPILOT_ARDUPILOTMEGA)
+        out = list(mk.map_vibration(self._from(self._build()), TS))
+        subjects = [(s, suffix) for s, suffix, _ in out]
+        assert subjects == [
+            ("vibration_mpss", ""),
+            ("accelerometer_clipping_count", "/0"),
+            ("accelerometer_clipping_count", "/1"),
+            ("accelerometer_clipping_count", "/2"),
+        ]
+        _, vec = _decode(out[0][2], Decomposed3DVector)
+        assert (vec.vector.x, vec.vector.y, vec.vector.z) == pytest.approx(
+            (0.0030, 0.0029, 0.0027)
+        )
+        assert vec.frame_id == "body"
+        counts = [_decode(env, TimestampedInt)[1].value for _, _, env in out[1:]]
+        assert counts == [0, 4, 17]
+
+    def test_px4_levels_are_not_an_acceleration_vector(self):
+        self._hear(m.MAV_AUTOPILOT_PX4)
+        assert self._subjects() == ["accelerometer_clipping_count"] * 3
+
+    def test_levels_wait_for_the_autopilots_heartbeat(self):
+        assert self._subjects() == ["accelerometer_clipping_count"] * 3
+
+    def test_another_components_heartbeat_does_not_decide(self):
+        self._hear(m.MAV_AUTOPILOT_PX4)
+        self._hear(m.MAV_AUTOPILOT_ARDUPILOTMEGA, component=191)
+        assert "vibration_mpss" not in self._subjects()
+        self._hear(m.MAV_AUTOPILOT_ARDUPILOTMEGA)
+        self._hear(m.MAV_AUTOPILOT_INVALID, component=1)
+        assert "vibration_mpss" in self._subjects()
+
+    def test_is_dispatched_and_its_subjects_are_declared(self):
+        assert mk.MESSAGE_HANDLERS["VIBRATION"] is mk.map_vibration
+        for subject in ("vibration_mpss", "accelerometer_clipping_count"):
+            assert subject in mk.MAVLINK_SUPPORTED_SUBJECTS
+            assert keelson.is_subject_well_known(subject)
 
 
 class TestMapMissionCurrent:
