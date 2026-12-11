@@ -23,6 +23,7 @@ control_ownership/v1:         keelson.interfaces.control_ownership.ControlOwners
 container_control/v1:         keelson.interfaces.container_control.ContainerControl
 emergency_stop/v1:            keelson.interfaces.emergency_stop.EmergencyStop
 mavlink_command/v1:           keelson.interfaces.mavlink_command.MavlinkCommand
+navigation_control/v1:        keelson.interfaces.navigation_control.NavigationControl
 network_ping_pong/v1:         keelson.interfaces.network_ping_pong.NetworkPingPong
 replay_control/v1:            keelson.interfaces.replay_control.ReplayControl
 route_planner/v1:             keelson.interfaces.route_planner.RoutePlanner
