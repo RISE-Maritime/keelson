@@ -13,6 +13,7 @@ import json
 import logging
 import argparse
 import threading
+from math import isfinite
 from pathlib import Path
 
 import zenoh
@@ -24,6 +25,7 @@ from keelson.payloads.Primitives_pb2 import (
     TimestampedInt,
     TimestampedString,
 )
+from keelson.payloads.VesselOutline_pb2 import VesselOutline
 from keelson.payloads.foxglove.FrameTransform_pb2 import FrameTransform
 from keelson.payloads.foxglove.LocationFix_pb2 import LocationFix
 from keelson.scaffolding import (
@@ -39,6 +41,7 @@ from keelson.scaffolding import (
 
 logger = logging.getLogger("platform-geometry")
 HEADING_SUBJECT = "heading_true_north_deg"
+OUTLINE_SUBJECT = "vessel_outline_m"
 
 # Variance published for an axis whose accuracy the configuration does not state.
 # (100 m)^2 -- wide enough that no consumer mistakes it for a survey.
@@ -190,6 +193,8 @@ def _pubsub_subjects_for_config(config: dict) -> set:
             subjects.add("location_fix_accuracy_horizontal_m")
         if position.get("accuracy_vertical_m") is not None:
             subjects.add("location_fix_accuracy_vertical_m")
+    if config.get("vessel_outlines"):
+        subjects.add(OUTLINE_SUBJECT)
     return subjects
 
 
@@ -223,6 +228,17 @@ def _validate_config(config: dict) -> None:
     # JSON's Python decoder accepts NaN, which schema range checks can miss.
     if heading is not None and not 0 <= heading < 360:
         raise ValidationError("position.heading_deg must be finite and in [0, 360)")
+    for name, outline in config.get("vessel_outlines", {}).items():
+        points = {tuple(point) for point in outline["coordinates_m"]}
+        try:
+            finite = all(isfinite(x) and isfinite(y) for x, y in points)
+        except OverflowError:
+            finite = False
+        if not finite or len(points) < 3:
+            raise ValidationError(
+                f"vessel_outlines.{name}.coordinates_m needs at least three "
+                "distinct finite points"
+            )
 
 
 def set_config(new_config: dict) -> None:
@@ -343,6 +359,27 @@ def run(session: zenoh.Session, args: argparse.Namespace):
                 put(
                     session,
                     key_boa,
+                    enclose(payload.SerializeToString(), enclosed_at=timestamp),
+                )
+
+            for name, outline in config.get("vessel_outlines", {}).items():
+                coordinates = outline["coordinates_m"]
+                if coordinates[0] == coordinates[-1]:
+                    coordinates = coordinates[:-1]
+                payload = VesselOutline()
+                payload.timestamp.FromNanoseconds(timestamp)
+                for x, y in coordinates:
+                    payload.points.add(x=x, y=y)
+                key = construct_pubsub_key(
+                    args.realm,
+                    args.entity_id,
+                    OUTLINE_SUBJECT,
+                    f"{args.source_id}/{name}",
+                )
+                logger.debug("Putting to %s", key)
+                put(
+                    session,
+                    key,
                     enclose(payload.SerializeToString(), enclosed_at=timestamp),
                 )
 
