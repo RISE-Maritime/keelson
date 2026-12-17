@@ -216,6 +216,7 @@ def test_track_offset_reverse_and_speed_plan_factor_roundtrip():
         "cross_track_offset_m",
         "cross_track_offset_fraction",
         "reverse",
+        "repeat",
     ]
     assert all(f.has_presence for f in track.fields)
     req = ReqCls()
@@ -232,6 +233,7 @@ def test_track_offset_reverse_and_speed_plan_factor_roundtrip():
     assert not decoded.order.HasField("speed_knots")
     order = ReqCls().order.DESCRIPTOR
     assert order.fields_by_name["speed_plan_factor"].number == 9
+    assert track.fields_by_name["repeat"].number == 5
     assert order.fields_by_name["speed_plan_factor"].has_presence
 
 

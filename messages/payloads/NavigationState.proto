@@ -109,6 +109,12 @@ message GuidanceOrder {
     // The route edition is unchanged -- not a new route. resume_from_waypoint_id, when given, names
     // the waypoint to make for in that direction.
     optional bool reverse = 4;
+    // Sail the route as a circuit, round and round until told otherwise: from its last waypoint
+    // back to its first, on the closing leg that leaves the last waypoint (its planned speed and
+    // corridor), then on again from the first. Reaching the last waypoint never ends the voyage.
+    // For a patrol, a survey line run again, a test circuit. With `reverse`, the circuit runs the
+    // other way round. The route edition is unchanged: keelson.Route stays the open RTZ sequence.
+    optional bool repeat = 5;
   }
 
   // Stop making way and keep station where the order finds her, until told otherwise.
