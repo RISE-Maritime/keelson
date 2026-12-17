@@ -1,6 +1,7 @@
+import re
 import time
 import logging
-from typing import Tuple
+from typing import Optional, Tuple
 from pathlib import Path
 
 import yaml
@@ -42,6 +43,17 @@ KEELSON_RPC_INTERFACE_LIVELINESS_KEY_FORMAT = (
     KEELSON_BASE_KEY_FORMAT + "/@rpc/{interface}/{version}/*/{source_id}"
 )
 
+# RPC attachment keys (protocol-specification.md §3.8). The attachment is a
+# zenoh-ext serialized map of string keys to string values; these are the
+# keys the specification defines.
+ATTACHMENT_CALLER = "caller"  # the calling process: "{entity_id}/{source_id}"
+ATTACHMENT_OPERATOR = "operator"  # the person at the caller, audit only
+
+# A caller is a keelson identity, entity then source, each chunk in key-chunk
+# characters (§3.8). A rank or permission entry is a caller or a prefix of one
+# (an entity alone covers every source on it).
+_CALLER_CHUNK = re.compile(r"[a-z0-9_\-.]+")
+
 PUB_SUB_KEY_PARSER = parse.compile(KEELSON_PUB_SUB_KEY_FORMAT)
 REQ_REP_KEY_PARSER = parse.compile(KEELSON_REQ_REP_KEY_FORMAT)
 LIVELINESS_KEY_PARSER = parse.compile(
@@ -55,6 +67,56 @@ RPC_INTERFACE_LIVELINESS_KEY_PARSER = parse.compile(
 )
 
 logger = logging.getLogger("keelson")
+
+
+def _caller_chunks(text) -> Optional[list]:
+    if not isinstance(text, str) or not text:
+        return None
+    chunks = text.split("/")
+    if all(_CALLER_CHUNK.fullmatch(c) for c in chunks):
+        return chunks
+    return None
+
+
+def is_valid_caller(caller) -> bool:
+    """True if ``caller`` is ``{entity_id}/{source_id}``: at least two
+    chunks, each in key-chunk characters (protocol-specification.md §3.8)."""
+    chunks = _caller_chunks(caller)
+    return chunks is not None and len(chunks) >= 2
+
+
+def is_valid_caller_entry(entry) -> bool:
+    """True if ``entry`` names an entity or an entity/source: one or more
+    chunks in key-chunk characters. Used for rank and permission lists."""
+    return _caller_chunks(entry) is not None
+
+
+def caller_matches(caller, entry) -> bool:
+    """True if ``entry`` covers ``caller``, chunk by chunk: ``roc-gbg``
+    covers ``roc-gbg/console/2``, but not ``roc-gbg2/console/2``."""
+    if not is_valid_caller(caller):
+        return False
+    entry_chunks = _caller_chunks(entry)
+    if entry_chunks is None:
+        return False
+    caller_chunks = caller.split("/")
+    return caller_chunks[: len(entry_chunks)] == entry_chunks
+
+
+def caller_attachment(
+    entity_id: str, source_id: str, operator: Optional[str] = None
+) -> dict:
+    """The RPC attachment naming this process as the caller (§3.8), built
+    from its own ``--entity-id`` and ``--source-id``, with the person at it
+    as ``operator`` when there is one. Raises ``ValueError`` on an invalid
+    identity."""
+    caller = f"{entity_id}/{source_id}"
+    if not is_valid_caller(caller):
+        raise ValueError(f"not a valid caller identity: {caller!r}")
+    attachment = {ATTACHMENT_CALLER: caller}
+    if operator:
+        attachment[ATTACHMENT_OPERATOR] = operator
+    return attachment
 
 
 def _is_valid_interface_version(version: str) -> bool:

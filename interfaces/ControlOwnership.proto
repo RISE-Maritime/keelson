@@ -1,0 +1,105 @@
+syntax = "proto3";
+
+package keelson.interfaces.control_ownership;
+
+import "ControlOwnershipState.proto";
+import "VehicleControl.proto";
+
+// Control ownership at the executor (protocols/control_ownership.yaml).
+//
+// An executor groups its resources into control groups (`motion`, `limits`),
+// each with at most one owner. Only the owner's streams are connected, and
+// only the owner may call the procedures its config lists under the group.
+// The executor serves this interface on
+//
+//   {base_path}/@v0/{entity_id}/@rpc/control_ownership/v1/{procedure}/{executor}
+//
+// and publishes `control_ownership/{executor}/{group}` and
+// `control_ownership_event/{executor}`.
+//
+// Rules:
+// - The caller is named by the `caller` RPC attachment (protocol-specification
+//   §3.8), never by a request field. A call without a valid caller, or from a
+//   caller not in the executor's ranks, is refused with ErrorResponse
+//   PERMISSION_DENIED.
+// - A call that does not fit the group's state (nothing pending, not the
+//   owner, a request already pending) is refused with INVALID_STATE. An
+//   unknown group or a bad mapping is INVALID_ARGUMENT.
+// - While the executor's emergency stop is latched every call is refused
+//   with INVALID_STATE.
+// - Every call carries a request_id chosen by the caller. A repeated call
+//   with the same request_id returns the original outcome.
+// - A mapping, where a call carries one, becomes the group's connections in
+//   the same step as the transfer, so there is no gap. Its axes must belong
+//   to the group and name exact streams (no wildcards).
+// - Every procedure replies with the group's state after the call.
+
+message RequestControl {
+  string request_id = 1;
+  string group = 2;
+  // Connected when control is granted. Unset or empty: nothing connected.
+  keelson.interfaces.vehicle_control.ControlAxisMapping mapping = 3;
+  // How long the request may wait for consent. 0, or above the executor's
+  // request_timeout_s: the executor's request_timeout_s.
+  float timeout_s = 4;
+}
+
+message DeclineRequest {
+  string request_id = 1;
+  string group = 2;
+  // The request_id of the pending request being declined.
+  string pending_request_id = 3;
+  string reason = 4;
+}
+
+message CancelRequest {
+  string request_id = 1;
+  string group = 2;
+  // The request_id of the caller's own pending request.
+  string pending_request_id = 3;
+}
+
+message ReleaseControl {
+  string request_id = 1;
+  string group = 2;
+  // The pending requester's caller: a handover, with the requester's mapping.
+  // Empty: the group passes to its fallback owner with the fallback mapping,
+  // or to nobody.
+  string to = 3;
+}
+
+message AllowTakeover {
+  string request_id = 1;
+  string group = 2;
+  bool allowed = 3;
+}
+
+message TakeControl {
+  string request_id = 1;
+  string group = 2;
+  // The caller to put in control. Empty: the caller itself. It must be in the
+  // executor's ranks; the caller's own rank decides whether the take is
+  // allowed.
+  string to = 3;
+  // Connected at once. Unset and `to` is the group's fallback owner: the
+  // fallback mapping. Otherwise unset: nothing connected.
+  keelson.interfaces.vehicle_control.ControlAxisMapping mapping = 4;
+  string reason = 5;
+}
+
+service ControlOwnership {
+  // Granted at once if the group has no owner or the owner allows takeover;
+  // otherwise pending until released to, declined, cancelled or expired.
+  rpc request(RequestControl) returns (keelson.ControlOwnershipState);
+  // By the owner: refuse the pending request.
+  rpc decline(DeclineRequest) returns (keelson.ControlOwnershipState);
+  // By the requester: withdraw its own pending request.
+  rpc cancel(CancelRequest) returns (keelson.ControlOwnershipState);
+  // By the owner: hand over to the pending requester, or give up control.
+  rpc release(ReleaseControl) returns (keelson.ControlOwnershipState);
+  // By the owner: let requests be granted without consent.
+  rpc allow_takeover(AllowTakeover) returns (keelson.ControlOwnershipState);
+  // By a caller ranked above the owner (or anyone ranked, if no owner):
+  // immediate, without consent. The displaced owner is told by the event.
+  rpc take(TakeControl) returns (keelson.ControlOwnershipState);
+}

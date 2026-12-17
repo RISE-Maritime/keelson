@@ -5,15 +5,31 @@ from unittest.mock import Mock
 
 import pytest
 
+import zenoh
+
+import keelson
 from keelson.interfaces.ErrorResponse_pb2 import ErrorResponse
-from keelson.scaffolding import ReplyTracker, RpcOp, reply_err, serve_rpc
+from keelson.scaffolding import (
+    ReplyTracker,
+    RpcOp,
+    decode_rpc_attachment,
+    encode_rpc_attachment,
+    reply_err,
+    serve_rpc,
+)
+
+# zenoh-ext bytes of {"caller": "carl@roc2", "x": "y"}, produced by zenoh-ts
+# 1.10.2 (zserialize with ZS.map(ZS.string(), ZS.string())). Pins the format
+# shared with the TypeScript and Rust bindings.
+_TS_BYTES = bytes.fromhex("020663616c6c6572096361726c40726f633201780179")
 
 
-def _make_query(request_bytes: bytes = b""):
+def _make_query(request_bytes: bytes = b"", attachment=None):
     query = Mock()
     payload = Mock()
     payload.to_bytes = Mock(return_value=request_bytes)
     query.payload = payload if request_bytes else None
+    query.attachment = attachment
     return query
 
 
@@ -184,6 +200,152 @@ def test_summarizer_appears_in_audit_log_and_is_error_contained(session, caplog)
     assert any("seek(target=42) -> OK" in m for m in messages)
 
 
+def _serve_capturing(session):
+    seen = {}
+
+    def handler(op: RpcOp):
+        seen["op"] = op
+        op.reply_ok()
+
+    serve_rpc(
+        session,
+        base_path="realm",
+        entity_id="boat",
+        responder_id="conn/0",
+        interface="replay_control",
+        handlers={"play": handler},
+    )
+    return seen, _declared_callbacks(session)["play"][1]
+
+
+@pytest.mark.unit
+def test_attachment_matches_the_zenoh_ts_bytes():
+    assert encode_rpc_attachment({"caller": "carl@roc2", "x": "y"}) == _TS_BYTES
+    assert dict(decode_rpc_attachment(_TS_BYTES)) == {"caller": "carl@roc2", "x": "y"}
+
+
+@pytest.mark.unit
+def test_caller_reaches_the_handler_and_the_audit_log(session, caplog):
+    seen, callback = _serve_capturing(session)
+    attachment = zenoh.ZBytes(
+        encode_rpc_attachment(keelson.caller_attachment("roc-gbg", "console/2", "carl"))
+    )
+    with caplog.at_level(logging.INFO, logger="keelson.scaffolding.rpc"):
+        callback(_make_query(attachment=attachment))
+    assert seen["op"].caller == "roc-gbg/console/2"
+    assert seen["op"].operator == "carl"
+    assert any(
+        "play() called by roc-gbg/console/2 (carl)" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.unit
+def test_no_attachment_means_no_caller(session):
+    seen, callback = _serve_capturing(session)
+    callback(_make_query())
+    assert seen["op"].caller is None
+    assert dict(seen["op"].attachment) == {}
+
+
+@pytest.mark.unit
+def test_undecodable_attachment_is_treated_as_none(session):
+    seen, callback = _serve_capturing(session)
+    query = _make_query(attachment=zenoh.ZBytes(b"\xff\xff\xff"))
+    callback(query)
+    assert seen["op"].caller is None
+    query.reply.assert_called_once()
+
+
+@pytest.mark.unit
+def test_unknown_keys_are_kept_and_do_not_change_the_caller(session):
+    seen, callback = _serve_capturing(session)
+    attachment = encode_rpc_attachment(
+        {keelson.ATTACHMENT_CALLER: "roc-gbg/console/2", "x": "y"}
+    )
+    callback(_make_query(attachment=zenoh.ZBytes(attachment)))
+    assert seen["op"].caller == "roc-gbg/console/2"
+    assert seen["op"].attachment["x"] == "y"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "caller", ["carl@roc2", "roc-gbg", "Roc/console", "roc-gbg//2", "roc gbg/1", ""]
+)
+def test_an_invalid_caller_is_no_caller(session, caller):
+    seen, callback = _serve_capturing(session)
+    attachment = encode_rpc_attachment({keelson.ATTACHMENT_CALLER: caller})
+    callback(_make_query(attachment=zenoh.ZBytes(attachment)))
+    assert seen["op"].caller is None
+    assert seen["op"].attachment[keelson.ATTACHMENT_CALLER] == caller
+
+
+@pytest.mark.unit
+def test_caller_is_named_on_the_outcome_lines(session, caplog):
+    seen, callback = _serve_capturing(session)
+    attachment = zenoh.ZBytes(
+        encode_rpc_attachment({keelson.ATTACHMENT_CALLER: "roc-gbg/console/2"})
+    )
+
+    def refuse(op: RpcOp):
+        op.reply_err("no", ErrorResponse.Code.PERMISSION_DENIED)
+
+    serve_rpc(
+        session,
+        base_path="realm",
+        entity_id="boat",
+        responder_id="conn/0",
+        interface="replay_control",
+        handlers={"pause": refuse},
+    )
+    refused = _declared_callbacks(session)["pause"][1]
+    with caplog.at_level(logging.INFO, logger="keelson.scaffolding.rpc"):
+        callback(_make_query(attachment=attachment))
+        refused(_make_query(attachment=attachment))
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("play() by roc-gbg/console/2 -> OK" in m for m in messages)
+    assert any(
+        "pause() by roc-gbg/console/2 -> ERR(PERMISSION_DENIED)" in m for m in messages
+    )
+
+
+@pytest.mark.unit
+def test_caller_cannot_forge_log_lines(session, caplog):
+    _, callback = _serve_capturing(session)
+    forged = "carl@roc2\n[RPC] stop() -> OK"
+    attachment = zenoh.ZBytes(
+        encode_rpc_attachment({keelson.ATTACHMENT_CALLER: forged, "k\r": "v\x1b"})
+    )
+    with caplog.at_level(logging.INFO, logger="keelson.scaffolding.rpc"):
+        callback(_make_query(attachment=attachment))
+    messages = [r.getMessage() for r in caplog.records]
+    assert messages and all("\n" not in m and "\r" not in m for m in messages)
+    assert all("\x1b" not in m for m in messages)
+    assert any("called by carl@roc2\\n[RPC]" in m for m in messages)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "attachment", [{"caller": 1}, {1: "carl@roc2"}, {"caller": b"carl@roc2"}]
+)
+def test_encode_refuses_non_string_keys_and_values(attachment):
+    with pytest.raises(TypeError):
+        encode_rpc_attachment(attachment)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("wrap", [bytes, bytearray, memoryview, zenoh.ZBytes])
+def test_decode_accepts_every_bytes_form(wrap):
+    assert decode_rpc_attachment(wrap(_TS_BYTES))["caller"] == "carl@roc2"
+
+
+@pytest.mark.unit
+def test_decoded_attachment_is_read_only():
+    attachment = decode_rpc_attachment(_TS_BYTES)
+    with pytest.raises(TypeError):
+        attachment["caller"] = "someone@else"
+
+
 @pytest.mark.unit
 def test_reply_tracker_tracks_outcome_and_forwards_attributes():
     query = Mock()
@@ -208,3 +370,75 @@ def test_reply_tracker_tracks_outcome_and_forwards_attributes():
     tracker3 = ReplyTracker(Mock())
     tracker3.reply_err(b"\xff\xff-not-a-proto")
     assert tracker3.err_code == "?"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "caller, valid",
+    [
+        ("roc-gbg/console/2", True),
+        ("sv-aurora/nav", True),
+        ("rec-sv.aurora/a_b/c", True),
+        ("roc-gbg", False),
+        ("carl@roc2", False),
+        ("Roc/console", False),
+        ("roc-gbg//2", False),
+        ("roc-gbg/console/*", False),
+        ("", False),
+        (None, False),
+        (7, False),
+    ],
+)
+def test_is_valid_caller(caller, valid):
+    assert keelson.is_valid_caller(caller) is valid
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "caller, entry, matches",
+    [
+        ("roc-gbg/console/2", "roc-gbg", True),
+        ("roc-gbg/console/2", "roc-gbg/console", True),
+        ("roc-gbg/console/2", "roc-gbg/console/2", True),
+        ("roc-gbg/console/2", "roc-gbg/console/2/x", False),
+        ("roc-gbg2/console/2", "roc-gbg", False),
+        ("roc-gbg/console/22", "roc-gbg/console/2", False),
+        ("roc-gbg", "roc-gbg", False),
+        ("roc-gbg/console/2", "**", False),
+        (None, "roc-gbg", False),
+    ],
+)
+def test_caller_matches_chunk_by_chunk(caller, entry, matches):
+    assert keelson.caller_matches(caller, entry) is matches
+
+
+@pytest.mark.unit
+def test_caller_attachment_names_the_process_and_the_operator():
+    assert keelson.caller_attachment("sv-aurora", "nav") == {
+        keelson.ATTACHMENT_CALLER: "sv-aurora/nav"
+    }
+    assert keelson.caller_attachment("roc-gbg", "console/2", "carl") == {
+        keelson.ATTACHMENT_CALLER: "roc-gbg/console/2",
+        keelson.ATTACHMENT_OPERATOR: "carl",
+    }
+    with pytest.raises(ValueError):
+        keelson.caller_attachment("roc gbg", "console/2")
+
+
+@pytest.mark.unit
+def test_invoke_procedure_refuses_an_invalid_caller_before_sending():
+    from keelson.interfaces import invoke_procedure
+
+    session = Mock()
+    with pytest.raises(ValueError):
+        invoke_procedure(
+            session,
+            "realm",
+            "boat",
+            "replay_control",
+            "v1",
+            "play",
+            "conn/0",
+            attachment={keelson.ATTACHMENT_CALLER: "carl@roc2"},
+        )
+    session.get.assert_not_called()

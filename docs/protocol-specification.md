@@ -20,14 +20,62 @@ With:
 * `entity_id` being a unique id representing an entity within the realm (Normally the platform name ei. landkrabban, masslab, logging_pc_one)
 * `...` are specific key levels depending on the messaging pattern, these are further described below.
 
-> **NOTE:** Without exceptions, keys should adhere to `snake_case` style.
+### Simulated and replayed entities
+
+Simulated and replayed data use the same wire shapes as live data, so the
+**entity is the only tell**, and it is the one place the difference is written:
+
+* **Simulated:** anything a simulator authors publishes under entity
+  `sim-<name>`, including the simulator's own scenario or control entity
+  (`sim-usv-alpha`, `sim-slipway`).
+* **Replayed:** a replay republishes each recorded key under
+  `rec-<recorded entity>` (`sf18` → `rec-sf18`, `sim-usv-alpha` →
+  `rec-sim-usv-alpha`). The rewrite is idempotent: an entity that already
+  starts with `rec-` is not prefixed again, so `rec-rec-…` never occurs. The
+  MCAP replayer does this by default (`mcap2keelson --entity-prefix`, default
+  `rec-`).
+* **Instance:** a per-developer or per-run instance goes *after* the prefix:
+  `sim-<instance>-<name>`, e.g. `sim-dev1-usv-alpha`.
+* **Source:** `source_id` names the producer (§2.1.1) and never carries a
+  simulation or replay tag. A simulator publishes as itself (`slipway`,
+  `sitl`), not as `sim`; a replay keeps the recorded source unchanged and adds
+  no `/replay` chunk.
+* **Realm:** simulated and replayed entities live in the deployment's realm,
+  next to the live ones. A separate realm is not a marker.
+
+A consumer that needs to tell live from simulated or replayed data reads the
+entity prefix; nothing may branch on the source.
+
+> **NOTE:** Keys should adhere to `snake_case` style. The one accepted exception
+> is the `entity_id` chunk, which may be hyphenated: the `sim-` and `rec-`
+> prefixes above, and hyphenated platform names such as `srv-herakles`, are
+> valid entity ids.
 
 > **NOTE:** [Verbatim chunks](https://zenoh.io/blog/2024-04-30-zenoh-electrode/) allows some key spaces to be hermetically sealed from each other. Any chunk that starts with `@` is treated as a verbatim chunk, and can only be matched by an identical chunk. In general, verbatim chunks are useful in ensuring that `*` and `**` accidentally match chunks that are not supposed to be matched. A common case is API versioning where `@v1` and `@v2` should not be mixed or at least explicitly selected.
+
+> **NOTE:** Before 0.4.0 the version chunk was the plain `v0` (`{realm}/v0/...`). That form is unsupported, and no wildcard on one form matches the other; see [Key-expression migration](key-expression-migration.md).
 
 
 ### Publish, Subscribe & RPC (Queryable)
 
 RPC stands for remote procedure call and refers to the queryables in zenoh. So both connectors and processors can use both pubsub and rpc (queryables) depending on how the api is designed.
+
+### Executors and acts
+
+An **executor** is a source that turns what it receives on the bus into effect outside the bus: on actuators, propulsion, steering, payload machinery, or another control system it commands. Being an executor is a property of an effect, not of a process. `mavlink2keelson` is an executor for the axes it drives and for the orders it forwards to the autopilot, and a producer for the telemetry it publishes. A bridge that forwards into a control network (autopilot PGNs on NMEA 2000) is an executor. Recorders, displays, processors that publish only to the bus, and bridges into systems that do not act are not. The test: if this process stopped, would something outside the bus stop being driven?
+
+A **connection** binds one stream, by its exact key (subject and `source_id`, no wildcards), to one effect of an executor. A mapping of a control axis to a joystick stream is a connection. "All joysticks" is not.
+
+An **act** is an RPC call that changes what an executor does: making or removing a connection, an order, a mode change.
+
+1. Publishing is unrestricted. Nothing published has effect by itself.
+2. An executor MUST act on a stream only while a connection to it is in force.
+3. A connection is made in one of two ways only: by deployment config read at startup, or by an act. An executor MUST NOT make one by itself: no default subscriptions, no discovery, no wildcards. Config is a connection made by whoever deploys the vessel, fixed for the life of the process.
+4. An executor MUST publish the connections in force that drive its outputs, on change and at a regular rate, so that recordings show what was driving it. Where it keeps control ownership, its `control_ownership` state carries them (`protocols/control_ownership.yaml`). Connections that only inform a control system (sensor injection) are exempt.
+5. An executor MAY restrict who may perform an act, by the `caller` attachment (§3.8). The emergency stop MUST NOT be restricted. Other emergency acts that steer (crash stop and similar manoeuvres) are orders like any other, and MAY be restricted.
+6. Every executor MUST serve `emergency_stop/v1` (`protocols/emergency_stop.yaml`). On STOP it latches, removes every connection made by an act, ends every standing order, cuts its outputs and publishes its stop state. Connections made by config stay (rule 3), but while latched its output gate keeps anything they carry from reaching the cut outputs. RESET restores nothing: connections made by an act are made again by an act, an ended order does not resume (rule 8), and connections made by config act again.
+7. A stream connected to an executor is trusted as named. Where that is not enough, a static Zenoh ACL on `put` restricts who may publish on its key. Keelson guards who connects a stream, not who publishes on it.
+8. A displaced order MUST NOT resume by itself. An order that has stopped driving the outputs, because a stream took over from it, a newer order replaced it or a stop ended it, takes effect again only by a new order, or by an act that explicitly resumes it, such as selecting the mode that follows it. Arming, removing or losing the stream that displaced it, and RESET do not.
 
 ## 2. PUBSUB - Publish- Subscribe messaging
 
@@ -91,20 +139,32 @@ clears neither bar of §2.1.3).
 
   `.../pubsub/rudder_angle_deg/{producer}/{instance}`
 
-* The **subject** names the quantity; the **`source_id`** names the device. A
-  twin-screw ship publishes `propeller_rate_rpm` twice. There is no
+* The **subject** names the quantity; the **`source_id`** names the device
+  (§2.2.2). A twin-screw ship publishes `propeller_rate_rpm` twice. There is no
   `propeller_rate_port_rpm`: an instance is neither a property nor a unit, and
   the `<entity>_<property>_<unit>` grammar of §2.2.2 has nowhere to put one.
 * The instance is the **last chunk** of `source_id` (§2.1.1). The NMEA
   connector's producer already spans `<gateway-type>/<claimed-address>`; the
   instance follows it, so every existing key stays valid as a prefix of an
   instanced one.
+* When what is measured is a **path** rather than a device, the instance is the
+  path, written in as many chunks as it takes, and still last. A link from a
+  network manager to one responder on a peer is `{peer}/{responder source_id}`,
+  the responder's id keeping every chunk it has
+  (`.../network_round_trip_time_p95_ms/netman/shore/srv-herakles/sjofartsverket`).
+  A figure about the peer as a whole stops at `{peer}`
+  (`.../network_ping_loss_pct/netman/shore`), so `.../{producer}/{peer}/**`
+  receives both.
 * Where the source reports an instance, carry **that** value through. NMEA 2000
   numbers its devices: PGN 127245 (Rudder) and 127488/127489 (Engine) each
   carry an instance field, and a connector translating them passes it on rather
   than interpreting it.
 * A **name** is for a producer that genuinely holds one — a configuration file,
-  or a simulator authoring its own vessel. **A connector MUST NOT infer `port`
+  or a simulator authoring its own vessel. The name is the producer's choice of
+  device name, not a simulation marker: a simulator publishing two rudders on
+  `sim-usv-alpha` writes `.../rudder_angle_deg/slipway/port` and
+  `.../rudder_angle_deg/slipway/starboard`, where `slipway` is the producer and
+  the entity already says the data is simulated (§1). **A connector MUST NOT infer `port`
   from instance 0.** The numbering belongs to whoever installed the devices, not
   to the standard, and a guessed side produces a plausible key that no consumer
   can detect as wrong.
@@ -201,8 +261,10 @@ same reason it applies to subscriptions.
 This trade-off — wildcard isolation at the cost of discoverability — should
 **not** be replicated for other classes of context. The discoverability tax
 compounds with each new verbatim extension, and most context distinctions
-(producer role, setpoint vs. measurement, modality of observation, …) can be
-expressed via `source_id` without introducing a new verbatim chunk. A new
+(producer role, modality of observation, …) can be expressed via `source_id`
+without introducing a new verbatim chunk. A difference in what the value
+*means*, such as setpoint vs. measurement, is a different subject
+([Section 2.2](#22-message-format-specification)), not a `source_id`. A new
 verbatim extension should clear two bars:
 
 1. The isolation property prevents a safety-class bug (an accidental mixing
@@ -227,6 +289,12 @@ The main design principles behind this scheme are:
 * Well-known payloads are defined by a schema that describes how to interpret the **data**.
 * Each (well-known) payload is associated with one or more subjects that describes how to interpret the **information**.
 * Each subject or procedure is part of the key when publishing data to zenoh, refer to the section about [keys](#21-specific-key-space-design), this helps the sender and receiver to put the information into a **context**.
+
+A subject fixes the meaning of a value; `source_id` carries its origin and referent. Values that differ in meaning are different subjects. Everything published on one subject is interchangeable in meaning, though it may differ in quality. An ordered heading and a measured heading are the same data with a different meaning, so they are two subjects: a setpoint published on the measurement's subject would read as a perfect, noise-free sensor.
+
+The setpoint's subject is **`<measurement subject>_setpoint`**: a controller's active reference value for that measurement, published by the executor (§1, "Executors and acts") — the controller holding the reference in force — never by a client of the RPC that ordered it. Same type, unit and sign as the measurement; the suffix follows the unit (`thrust_pct` / `thrust_pct_setpoint`). No other suffixes by analogy.
+
+The executor MUST republish a setpoint at a regular rate, unchanged or not, while it is in force, and MUST stop when it no longer is: an autopilot in standby holds no heading and publishes none. A consumer MUST treat a setpoint it has not heard within its own staleness limit as no setpoint. Silence does not say why — standby, a stalled executor or a lost link — and a consumer that needs to know reads the executor's presence (§5.1) and its mode. The subject's liveliness token stays up throughout, declaring capability as on any other subject (§5.2).
 
 #### 2.2.1 What belongs on the bus (and in what shape)
 
@@ -270,6 +338,8 @@ A latitude/longitude pair is modelled by *what it claims*, not by which transpor
 
 > **NOTE:** free map rendering in Foxglove Studio is not a reason to model a plan as `LocationFix`. Conversion for display belongs at the visualization edge (e.g. the Foxglove bridge converting a route to foxglove types for drawing), not in the domain model.
 
+**Where a fix is measured.** On an own-ship `LocationFix`, `frame_id` names the frame in the publishing platform's `frame_transforms` at whose origin the fix was measured, and is empty when the publisher does not know that frame.
+
 The whole rule in one table:
 
 | Data | Parts independently useful? | Foreign authored artifact? | Verdict |
@@ -281,17 +351,47 @@ The whole rule in one table:
 
 This extends the existing guidance to *reuse existing subjects rather than re-model* (PR #154): that says don't duplicate what already exists; this says, for genuinely new data, which of the three bins it goes in.
 
-#### 2.2.2 Naming convention for `subject`s category
+#### 2.2.2 Naming a `subject`
 
-There are three distinct kind of payloads that has to be covered by a naming convention for `subject`s:
+**Where the information came from goes in `source_id`. What the information *is* goes in the `subject`.**
 
-* **raw** "arbitrary bytes", where we do not know the schema or do not want to express the schema as a protobuf type, these all fall under the special subject `raw` using the payload type [`TimestampedBytes`](https://github.com/RISE-Maritime/keelson/messages/payloads/TimestampedBytes.proto)
-* **primitive payloads**, which have a specific meaning but where the protobuf type is generic, i.e [`TimestampedFloat`](https://github.com/RISE-Maritime/keelson/messages/payloads/TimestampedFloat.proto) or similar. In this case the subject needs to be very informative with regards to that value and we employ the following convention: `<entity>_<property>_<unit>` where `entity`, `property` and `unit` are constrained to alphanumeric characters. For example `rudder_angle_deg`.
-* **complex payloads**, which have a specific protobuf type that is not shared with any other subject. In this case, the subject name should be the snake_case version of the protobuf message name, for example `RawImage` -> `raw_image`.
+That one split decides most naming arguments before they start. The subject names the quantity and nothing else: not the device that produced it, not which of two identical devices it was, not what state the system was in at the time. All of that is `source_id` (§2.1.1) or a payload field.
 
-In general, [`subjects.yaml`](https://github.com/RISE-Maritime/keelson/messages/subjects.yaml) contains the current well-known subjects and can be regarded as the style-guide to follow.
+§2.2.1 decides whether something has earned a subject at all. This section is about the name it gets once it has.
 
-### Units Summary in Subjects
+**The grammar.** Three kinds of payload, three shapes of name:
+
+* **raw** — "arbitrary bytes", where we do not know the schema or do not want to express the schema as a protobuf type. These all fall under the special subject `raw` using the payload type [`TimestampedBytes`](https://github.com/RISE-Maritime/keelson/messages/payloads/TimestampedBytes.proto).
+* **primitive payloads** — a specific meaning carried by a generic protobuf type, i.e. [`TimestampedFloat`](https://github.com/RISE-Maritime/keelson/messages/payloads/TimestampedFloat.proto) or similar. The subject has to carry the whole meaning, because the type carries none of it: `<entity>_<property>_<unit>`, each part alphanumeric. For example `rudder_angle_deg`.
+* **complex payloads** — a protobuf type not shared with any other subject. The subject is the snake_case of the message name: `RawImage` → `raw_image`.
+
+**The rules.**
+
+* **Lowercase `snake_case`,** always.
+* **A dimensional value ends in its unit,** drawn from the table in §2.2.3 — that table is the vocabulary, not a sample of it. A bare number is not a measurement: `rudder_angle` could be degrees or radians and no consumer can tell. A genuinely dimensionless value (`location_fix_hdop`, `mmsi_number`, a count) takes no unit token, and those are enumerated in §2.2.3 so the absence reads as a decision rather than an oversight.
+* **The datum or reference frame belongs in the name.** `altitude_above_msl_m`, `water_level_above_chart_datum_m`, `heading_true_north_deg` — a bare height is not a height, and a producer that had to pick the datum from an enum would be asserting a survey datum it does not know.
+* **Do not name a subject for a decomposition nobody performed.** `water_level_above_chart_datum_m` rather than a tide height: a gauge reads the sea where it is, surge and meteorological component included, and a name for the astronomical part alone would claim a split the producer never made.
+* **One subject per type.** Lifecycle lives in the payload — `Route.status`, `Voyage.status` — never in the name. Earlier revisions minted `route_active`, `route_planned` and `voyage_active`, which encoded the same state a second time in the key: nothing then stopped a `Route{status=PLANNED}` landing on `route_active`, and a subscriber had two sources of truth to reconcile by hand.
+* **Split one quantity into several subjects only when an instrument or a controller holds each directly and none can always be derived from another.** A conversion that needs an optional configuration value, such as a device's rating, is not always possible. The three echo-sounder depths (`depth_below_transducer_m`, `depth_below_keel_m`, `depth_below_surface_m`) qualify: NMEA 0183 DBT/DBK/DBS and PGN 128267 each report one, and the offsets relating them are on no subject. This is the counterweight to the rule above, and it is a narrow one.
+
+**What never goes in the name:**
+
+| Not in the name | Where it goes instead | A name that was refused |
+|---|---|---|
+| Which of two identical devices | `source_id`, last chunk (§2.1.2) | `propeller_rate_port_rpm` |
+| Lifecycle or state | a payload field | `route_active`, `voyage_active` |
+| A command or a request | an RPC interface (§3) | any `cmd_*` subject |
+| A value derived by fixed mapping | nowhere — it is consumer-side (§2.2.1) | a Beaufort force, a visibility band |
+| A quantity that already has a subject | the existing subject | `radio_rssi`, superseded by `radio_rssi_dbm` |
+
+[`subjects.yaml`](https://github.com/RISE-Maritime/keelson/messages/subjects.yaml) holds the current well-known subjects, and its commentary records why individual ones are named as they are. It is a worked example of these rules, not a substitute for them.
+
+`sdks/python/tests/test_subject_naming.py` enforces the mechanical half — the case, the unit vocabulary, the pairing of a setpoint with its measurement, the `cmd_*` prohibition — against every entry in `subjects.yaml`, and reads the unit table below as its source of truth.
+
+#### 2.2.3 Units in subject names
+
+The closed vocabulary for the trailing token of a dimensional primitive subject. A unit used by a subject but missing here is a test failure, and so is a unit here that no subject uses, so this table and `subjects.yaml` cannot drift apart.
+
 | Unit Symbol  | Full Unit Name                     | Example Subjects Using It                                                |
 |--------------|------------------------------------|--------------------------------------------------------------------------|
 | m            | meter                              | location_fix_accuracy_horizontal_m, draught_mean_m, altitude_above_msl_m |
@@ -318,6 +418,7 @@ In general, [`subjects.yaml`](https://github.com/RISE-Maritime/keelson/messages/
 | gauss        | gauss (magnetic field strength)    | magnetic_field_gauss                                                     |
 | lux          | lux (illuminance)                  | illuminance_lux                                                          |
 | s            | seconds                            | heave_period_s, target_tcpa_s, battery_time_remaining_s                  |
+| ms           | milliseconds                       | network_round_trip_time_jitter_ms, network_round_trip_time_p95_ms        |
 | newton       | newtons                            | force_newton                                                             |
 | newton_meter | newton-meters                      | moment_newton_meter                                                      |
 | db           | decibels (dimensionless ratio)     | radio_rsrq_db, radio_sinr_db                                             |
@@ -325,6 +426,10 @@ In general, [`subjects.yaml`](https://github.com/RISE-Maritime/keelson/messages/
 | mhz          | megahertz                          | radio_downlink_bandwidth_mhz, radio_uplink_bandwidth_mhz                 |
 | bps          | bits per second                    | radio_downlink_bitrate_bps, radio_uplink_bitrate_bps                     |
 | bytes        | bytes                              | disk_free_bytes                                                          |
+
+**Deliberately without a unit.** A handful of subjects carry a generic numeric payload and still take no unit token, because the quantity has no dimension: identifiers (`imo_number`, `mmsi_number`, `radio_cell_id`, `radio_physical_cell_id`, `radio_earfcn`), dimensionless ratios (`location_fix_hdop`, `location_fix_pdop`, `location_fix_vdop`), counts (`location_fix_satellites_used`, `location_fix_satellites_visible`, `accelerometer_clipping_count`) and coded statuses (`gnss_aiding_status`, `imu_system_status`, `button_state_change`). `sdks/python/tests/test_subject_naming.py` reads its allowlist from this paragraph, so a new unitless subject has to be added here consciously, which is the point.
+
+**A setpoint's unit.** A setpoint's name does not end in its unit. It is its measurement's name with `_setpoint` added (§2.2), so the unit is read with the suffix taken off.
 
 
 ## 3. Query - Request-Reply messaging (Remote Procedure Calls)
@@ -420,7 +525,38 @@ The intent: a consumer that sees an interface liveliness token can call any proc
 
 The natural design pressure: keep interfaces cohesive and small. Before adding a procedure to an existing interface, apply the co-implementation test — would every existing source serving this interface be able to implement the new procedure meaningfully, including a clean UNSUPPORTED reply? If not, it belongs in a separate interface. If a subset of procedures would naturally be implemented by a different *kind* of source than the rest, split the interface rather than forcing sources to advertise a surface that is mostly UNSUPPORTED noise.
 
+### 3.7 Calling every responder
+
+A caller MAY address every source serving a procedure on an entity in one call, by putting a wildcard in the responder slot:
+
+```
+{base_path}/@v0/{entity_id}/@rpc/{interface}/{version}/{procedure}/**
+```
+
+Such a call MUST be issued with `QueryTarget.ALL` and `ConsolidationMode.NONE`. Every queryable is declared `complete`, and the default target only promises to reach the best match, which across routers may be a single source. Consolidation could merge replies that belong to different sources.
+
+The caller collects replies until its own timeout. A responder may reply only after acting, so the timeout bounds which replies the caller sees, not what the responders do. Each reply's key names the source that answered. To tell which sources did not answer, the caller compares the repliers with the interface's liveliness tokens (§3.5). A missing reply is a fault to surface, as in §3.6.
+
+The first user is `emergency_stop/v1` (`protocols/emergency_stop.yaml`), whose callers SHOULD wait at least 5 s.
+
+### 3.8 The RPC attachment
+
+A caller MAY attach a map of string keys to string values to any RPC query, serialized in the zenoh-ext format:
+
+| Binding | Write | Read |
+| --- | --- | --- |
+| Python | `zenoh.ext.z_serialize(dict)` (`keelson.scaffolding.encode_rpc_attachment`, map from `keelson.caller_attachment`) | `zenoh.ext.z_deserialize(dict[str, str], …)` (`RpcOp.attachment`) |
+| TypeScript | `zserialize(map, ZS.map(ZS.string(), ZS.string()))` from `@eclipse-zenoh/zenoh-ts/ext` | `zdeserialize(ZD.map(ZD.string(), ZD.string()), …)` |
+| Rust | `zenoh_ext::z_serialize(&HashMap<String, String>)` | `zenoh_ext::z_deserialize::<HashMap<String, String>>` |
+
+Keys are defined by this section. A server MUST ignore keys it does not know, and MUST treat an attachment it cannot decode as no attachment. The attachment is not recorded: storages and recorders drop it, so whatever must be on record goes in the events a protocol publishes.
+
+**`caller`**: the calling process's own keelson identity, `{entity_id}/{source_id}` (`roc-gbg/console/2`, `sv-aurora/nav`): at least two chunks, each of lowercase letters, digits, `_`, `-` and `.`. Valid callers are the entities and sources of the realm: there is no other list of them. A server that allows or ranks callers names an entity or an entity/source in its lists and matches chunk by chunk, as keys are matched: the entry `roc-gbg` covers `roc-gbg/console/2`, but not `roc-gbg2/console/2`. A value that is not a valid identity is treated as no caller. It is a claim: Zenoh does not tell a queryable who sent a query, and keelson does not authenticate it. A server SHOULD log it (`serve_rpc` does). A procedure that restricts who may call it MUST refuse a call without it, or from a caller it does not allow, with `ErrorResponse` `PERMISSION_DENIED`. Authentication, when added, attests the same identity.
+
+**`operator`**: the person at the caller (`carl`), for the audit trail. Optional. A server MUST NOT grant or refuse anything on it: authority sits with the station, and persons at one station share it.
+
 ## 4. Message definition specification
+
 
 Most messages include a timestamp field, following the [Google Protobuf Timestamp specification](https://protobuf.dev/reference/protobuf/google.protobuf/#timestamp). The primary timestamp represents the system time of the logging computer. If synchronization with, or tracking of, other timekeeping devices or systems is logged with subject `time`.
 
@@ -1478,7 +1614,12 @@ sections, in this order:
    transitions. A state is recognised by one payload field having one value or
    being set/unset, or is derived and says how. A transition names the action
    that causes it; the action must be able to produce the target state. The
-   proto default is never a state.
+   proto default is never a state, except in an as-built protocol whose
+   published enum already made it one: that state says so with `default_ok:`
+   and why, because renumbering a shipped enum breaks the wire. The field may be a dotted path into a
+   repeated message (`containers.state`), which makes one lifecycle per
+   element. A transition with no `to` ends the record: its action is the
+   subject's own publish that no longer carries it.
 6. **Flows** — named orderings of actions with guards, one per way the protocol
    is used. Rendered as a sequence diagram each.
 7. **Invariants** — statements that must hold across messages. Markdown list.
@@ -1486,3 +1627,11 @@ sections, in this order:
 
 Sections 3–6 are normative. Sections 6 and 7 of this document move to
 `protocols/` when next revised.
+
+## 9. Provisional contracts
+
+An interface, procedure or subject listed in [`provisional.yaml`](https://github.com/RISE-Maritime/keelson/blob/main/messages/provisional.yaml) is provisional: it has not yet been shown to work between two sides. It MAY change with a release note, and MAY be removed at any minor release. Being provisional is not on the wire, so leaving the list changes no key.
+
+A new contract is listed from the start and leaves the list once it works between two sides. A telemetry subject needs only a publisher. A payload type follows the subject or interface that uses it, and a protocol has its own `status` (Section 8).
+
+For everything else, changing or removing it needs an agreed proposal first. Under `@v0` that is a matter of care, not a guarantee (Section 3.4). Every minor release goes through the list: each entry is kept, taken off, or removed.

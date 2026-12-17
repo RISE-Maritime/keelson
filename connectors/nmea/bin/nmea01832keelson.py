@@ -185,7 +185,9 @@ def publish_data(
     """Publish data to a Keelson subject."""
     parts = [source_id]
     if sentence_type:
-        parts.append(sentence_type)
+        # Keys are snake_case without exceptions (protocol-specification.md
+        # §2.1); pynmea2 spells sentence types in capitals, the wire does not.
+        parts.append(sentence_type.lower())
     if reference_frame:
         parts.append(reference_frame)
     effective_source_id = "/".join(parts)
@@ -261,6 +263,7 @@ def handle_gga(msg, session, args):
         loc.timestamp.FromNanoseconds(timestamp or time.time_ns())
         loc.latitude = msg.latitude
         loc.longitude = msg.longitude
+        loc.frame_id = args.frame_id
         if msg.altitude:
             try:
                 loc.altitude = float(msg.altitude)
@@ -343,7 +346,9 @@ def handle_rmc(msg, session, args):
             args.realm,
             args.entity_id,
             "location_fix",
-            enclose_from_lon_lat(msg.longitude, msg.latitude, timestamp),
+            enclose_from_lon_lat(
+                msg.longitude, msg.latitude, timestamp, frame_id=args.frame_id
+            ),
             args.source_id,
             sentence_type=msg.sentence_type,
         )
@@ -494,7 +499,9 @@ def handle_gll(msg, session, args):
             args.realm,
             args.entity_id,
             "location_fix",
-            enclose_from_lon_lat(msg.longitude, msg.latitude, timestamp),
+            enclose_from_lon_lat(
+                msg.longitude, msg.latitude, timestamp, frame_id=args.frame_id
+            ),
             args.source_id,
             sentence_type=msg.sentence_type,
         )
@@ -1204,7 +1211,7 @@ def handle_gsv(msg, session, args):
 
     A multi-constellation receiver sends one group per talker ($GPGSV,
     $GLGSV, ...), each with its own count, so the talker is appended to the
-    source_id (`.../GSV/gp`, `.../GSV/gl`) to keep them distinct series.
+    source_id (`.../gsv/gp`, `.../gsv/gl`) to keep them distinct series.
     """
     if str(msg.msg_num) != "1" or not msg.num_sv_in_view:
         return
@@ -1560,6 +1567,18 @@ def main():
         type=str,
         required=True,
         help="Source identifier for published data",
+    )
+
+    parser.add_argument(
+        "--frame-id",
+        type=str,
+        default="",
+        help=(
+            "Sensor frame the GGA/RMC/GLL location_fix is measured at: a "
+            "child_frame_id from the platform's frame_transforms (the antenna "
+            "mount). Empty = unknown. Not applied to fixes carried in "
+            "$PCDIN/$MXPGN, which come from other devices on the N2K bus."
+        ),
     )
 
     # Optional features

@@ -15,6 +15,7 @@
 /docs/payloads/*
 /docs/interfaces/*
 /docs/subjects-and-types.md
+/docs/qos-profiles.md
 /docs/interfaces.md
 /docs/protocols/*
 
@@ -69,7 +70,9 @@ site
 tmp/
 
 # AI
-.claude
+.claude/*
+!.claude/settings.json
+!.claude/skills/
 .devcontainer/devcontainer-lock.json
 
 # TAK data packages (contain client keys + plaintext passwords)

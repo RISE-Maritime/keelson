@@ -79,17 +79,17 @@ MAVLink source on UDP port 14550. Get telemetry onto the bus in three lines:
 
 ```bash
 # 1) start a local zenoh router (in another terminal, or via docker)
-docker run --rm -p 7447:7447 eclipse/zenoh:1.10.1
+docker run --rm -p 7447:7447 eclipse/zenoh:1.10.2
 
 # 2) start the connector
 mavlink2keelson \
-  --realm test --entity-id sitl --source-id mav/0 \
+  --realm test --entity-id sim-drone-1 --source-id mav/0 \
   --mavlink-url udpin:0.0.0.0:14550 \
   --target-system 1 \
   --mode peer --connect tcp/localhost:7447
 
 # 3) verify, in a third terminal
-z_sub -k "test/@v0/sitl/pubsub/**"
+z_sub -k "test/@v0/sim-drone-1/pubsub/**"
 ```
 
 You should see `vehicle_mode`, `vehicle_armed`,
@@ -212,6 +212,7 @@ Related Zenoh flags:
 | `--throttle-channel` | autodetect | RC channel the `"throttle"` manual-control axis drives. Must match the autopilot's `RCMAP_THROTTLE`. Autodetected on first run. |
 | `--config-file` | `${KEELSON_STATE_DIR:-~/.keelson}/mavlink-{entity_id}.json` | Per-vehicle cache file for the autodetected channel mapping (see "Channel autodetect" below). Set `KEELSON_STATE_DIR` to redirect the cache directory (recommended for container deployments — mount a volume and point the env var at it so the cache survives container restarts). |
 | `--injection-config` | none | Path to a YAML injection-mapping file. Absent → no injection subscriptions; see "Downlink: sensor injection" below. |
+| `--control-config` | none | Path to a YAML control config (`protocols/control_ownership.yaml`). With it, only a group's owner may set the control mapping or call the group's procedures, and control moves with `control_ownership/v1`; see "Control ownership" in `ZENOH_API.md`. Absent → any caller may set the mapping. |
 | `--strict-rates` | off | Turn injection rate-floor warnings and silent-producer warnings into a `RuntimeError` that exits the connector. Useful for CI / pre-deploy validation. See "Rate monitoring" in the injection section. |
 
 ### Channel autodetect
@@ -263,16 +264,21 @@ mavlink2keelson \
   --target-system 1 \
   --mode peer --connect tcp/192.168.1.10:7447
 
-# (3) ArduPilot SITL on a dev laptop, talking to a local zenoh router
+# (3) ArduPilot SITL on a dev laptop, talking to a local zenoh router.
+#     A simulated vehicle is a `sim-<name>` entity; the source still names
+#     the producer (docs/protocol-specification.md, "Simulated and replayed
+#     entities").
 mavlink2keelson \
-  --realm test --entity-id sitl --source-id mav/0 \
+  --realm test --entity-id sim-drone-1 --source-id mav/0 \
   --mavlink-url udpin:0.0.0.0:14550 \
   --target-system 1 \
   --mode peer --connect tcp/localhost:7447
 
-# (4) Replay a recorded flight against a peer
+# (4) Replay a recorded flight against a peer. Replayed data is a
+#     `rec-<recorded entity>` entity in the deployment's realm, never a
+#     separate realm.
 mavlink2keelson \
-  --realm replay --entity-id drone-1 --source-id mav/0 \
+  --realm rise --entity-id rec-drone-1 --source-id mav/0 \
   --mavlink-url tlog:flights/2026-05-14.tlog \
   --target-system 1 \
   --mode peer --connect tcp/192.168.1.10:7447
@@ -324,7 +330,7 @@ vehicle liveness.
 ## Security
 
 **The connector's entire command surface is unauthenticated.** Every RPC —
-`arm`, `set_mode`, `emergency_stop`, mission and geofence uploads, parameter
+`arm`, `set_mode`, `emergency_stop` (and `emergency_stop/v1` `stop`/`reset`), mission and geofence uploads, parameter
 writes, the `send_command_long` escape hatch — is served as a plain Zenoh
 queryable with **no authentication and no authorization**. Any client that
 can reach the connector's `@rpc` keyspace can arm and drive the vessel.
