@@ -1,0 +1,107 @@
+syntax = "proto3";
+
+package keelson.interfaces.vhf_radio;
+
+import "VhfRadioState.proto";
+
+// RPC interface for operating one marine VHF radiotelephone remotely: select
+// its channel, key and unkey its transmitter, and attach a headset to it.
+//
+// Roles, lifecycle and rules: protocols/vhf_radio.yaml. The domain types --
+// VhfRadioState, VhfPttGrant, VhfReleaseReason, and VhfEvent -- live in
+// messages/payloads/. This file keeps only the request/response wrappers and
+// the service.
+//
+// Key: {realm}/@v0/{station}/@rpc/vhf_radio/v1/{procedure}/{radio_id}, where
+// the station is the vessel or shore station the radio is fitted to and the
+// responder is the radio, the same source_id it publishes vhf_radio_state on.
+//
+// Contract, not implementation. Slipway's virtual VHF serves it for simulated
+// radios; a connector in front of a physical radio (CAT/serial control and a
+// sound card) can serve the same seven procedures. Nothing here names the
+// backend.
+//
+// THE RADIO IS AUTHORITATIVE. Every state-changing procedure returns the
+// radio's state after the call, and the radio publishes the same state on
+// vhf_radio_state. A client displays that, never its own request.
+//
+// PUSH-TO-TALK IS A LEASE, EXCLUSIVE PER RADIO. At most one client holds a
+// radio's push-to-talk. A grant lasts lease_ms unless renewed, and never
+// longer than max_transmit_s however often it is renewed. The radio's own
+// watchdog ends it -- the client does not have to be alive for the radio to
+// unkey. Nothing is queued and nothing resumes: a grant that ended for any
+// reason needs a fresh request_ptt, so a client that reconnects is silent
+// until its operator presses again.
+//
+// AUDIO IS MEDIA, NOT BUS TRAFFIC. open_audio exchanges a WebRTC offer and
+// answer (non-trickle: each SDP carries all of its candidates). The session is
+// one bidirectional audio track, Opus at 48 kHz: what the client sends is its
+// microphone, what it receives is the radio's loudspeaker. The radio decides
+// what is heard: it puts a client's microphone on the air only while that
+// client holds push-to-talk, and a simplex radio that is transmitting plays
+// nothing.
+//
+// Refusals use keelson.interfaces.ErrorResponse:
+//   PERMISSION_DENIED  request_ptt while another client holds it, or while
+//                      the radio is unavailable
+//   INVALID_ARGUMENT   a channel not in the radio's plan; an empty client_id
+//   INVALID_STATE      set_channel while keyed; renew/release with a grant_id
+//                      that is not the current grant
+//   NOT_FOUND          an audio_session_id the radio does not have
+//
+// Not a security boundary. client_id is what the client says it is; the
+// interlock stops two well-behaved clients colliding and nothing else.
+
+message GetStateRequest {}
+
+message SetChannelRequest {
+  string client_id = 1;
+  // ITU channel number; must be in VhfRadioState.channels.
+  uint32 channel = 2;
+}
+
+message RequestPttRequest {
+  string client_id = 1;
+  // The client's open audio session on this radio. A grant is tied to it:
+  // when the session closes, the grant ends. A client with no headset on the
+  // radio has nothing to transmit and is refused.
+  string audio_session_id = 2;
+}
+
+message RenewPttRequest {
+  string client_id = 1;
+  string grant_id = 2;
+}
+
+message ReleasePttRequest {
+  string client_id = 1;
+  string grant_id = 2;
+}
+
+message OpenAudioRequest {
+  string client_id = 1;
+  // The client's complete WebRTC offer.
+  string sdp_offer = 2;
+}
+
+message OpenAudioResponse {
+  string audio_session_id = 1;
+  // The radio's complete WebRTC answer.
+  string sdp_answer = 2;
+  keelson.VhfRadioState state = 3;
+}
+
+message CloseAudioRequest {
+  string client_id = 1;
+  string audio_session_id = 2;
+}
+
+service VhfRadio {
+  rpc get_state(GetStateRequest) returns (keelson.VhfRadioState);
+  rpc set_channel(SetChannelRequest) returns (keelson.VhfRadioState);
+  rpc request_ptt(RequestPttRequest) returns (keelson.VhfRadioState);
+  rpc renew_ptt(RenewPttRequest) returns (keelson.VhfRadioState);
+  rpc release_ptt(ReleasePttRequest) returns (keelson.VhfRadioState);
+  rpc open_audio(OpenAudioRequest) returns (OpenAudioResponse);
+  rpc close_audio(CloseAudioRequest) returns (keelson.VhfRadioState);
+}

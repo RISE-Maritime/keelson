@@ -15,8 +15,20 @@ from pymavlink.dialects.v20 import ardupilotmega as mavlink_dialect
 
 from conftest import mavlink2keelson
 
+from keelson.interfaces.VehicleNavigation_pb2 import (  # set_station_order
+    DynamicPositioning,
+    Loiter,
+    SetStationOrderRequest,
+    SetStationOrderResponse,
+    StationOrder,
+    PropulsionOrder,
+    SetPropulsionOrderRequest,
+    SetPropulsionOrderResponse,
+)
 from keelson.interfaces.VehicleCommon_pb2 import CommandResult
 from keelson.interfaces.VehicleNavigation_pb2 import (
+    CrashStopRequest,
+    CrashStopResponse,
     NavigationTarget,
     NavigationTargetResponse,
     SetCruiseSpeedRequest,
@@ -336,8 +348,11 @@ class TestRpcWiring:
             "mavlink_command": {"set_message_interval", "send_command_long"},
             "vehicle_navigation": {
                 "set_navigation_target",
+                "set_station_order",
+                "set_propulsion_order",
                 "set_cruise_speed",
                 "set_steering_order",
+                "crash_stop",
             },
             "vehicle_lifecycle": {"arm", "set_mode", "emergency_stop"},
             "vehicle_mission": {
@@ -425,6 +440,69 @@ class TestRpcWiring:
                 handlers["arm"](op)
         finally:
             lifecycle["arm"] = orig
+
+
+# ---------------------------------------------------------------------------
+# set_station_order
+# ---------------------------------------------------------------------------
+
+
+class TestSetStationOrder:
+    @pytest.mark.parametrize(
+        "order",
+        [
+            StationOrder(
+                dynamic_positioning=DynamicPositioning(
+                    latitude=57.7, longitude=11.9, heading_deg=270.0
+                )
+            ),
+            StationOrder(loiter=Loiter(latitude=57.7, longitude=11.9, radius_m=50.0)),
+        ],
+    )
+    def test_replies_unsupported_and_sends_nothing(self, order):
+        mav = _mock_mav()
+        req = SetStationOrderRequest(order=order)
+        op = _make_op(req, "set_station_order")
+        mavlink2keelson._handle_set_station_order(mav, _args(), op, 0)
+
+        # Neither a command nor a position target: a go-to would keep no heading.
+        assert not mav.mav.command_long_send.called
+        assert not mav.mav.set_position_target_global_int_send.called
+        op.query.reply.assert_called_once()
+        resp = SetStationOrderResponse()
+        resp.ParseFromString(op.query.reply.call_args.args[1])
+        assert resp.result == CommandResult.COMMAND_RESULT_UNSUPPORTED
+        assert resp.detail
+
+
+# ---------------------------------------------------------------------------
+# set_propulsion_order
+# ---------------------------------------------------------------------------
+
+
+class TestSetPropulsionOrder:
+    @pytest.mark.parametrize(
+        "order",
+        [
+            PropulsionOrder(speed_over_ground_mps=3.0),
+            PropulsionOrder(speed_through_water_mps=3.0),
+            PropulsionOrder(engine_pct=-40.0),
+            PropulsionOrder(shaft_rpm=600.0),
+        ],
+    )
+    def test_replies_unsupported_and_sends_nothing(self, order):
+        mav = _mock_mav()
+        req = SetPropulsionOrderRequest(order=order)
+        op = _make_op(req, "set_propulsion_order")
+        mavlink2keelson._handle_set_propulsion_order(mav, _args(), op, 0)
+
+        # Not even MAV_CMD_DO_CHANGE_SPEED: that is set_cruise_speed's leg speed.
+        assert not mav.mav.command_long_send.called
+        op.query.reply.assert_called_once()
+        resp = SetPropulsionOrderResponse()
+        resp.ParseFromString(op.query.reply.call_args.args[1])
+        assert resp.result == CommandResult.COMMAND_RESULT_UNSUPPORTED
+        assert resp.detail
 
 
 # ---------------------------------------------------------------------------
@@ -942,6 +1020,20 @@ class TestSetMode:
 # ---------------------------------------------------------------------------
 # emergency_stop, save_params
 # ---------------------------------------------------------------------------
+
+
+class TestCrashStop:
+    def test_answers_unsupported_and_sends_nothing(self):
+        # MAVLink has no crash stop; substituting a disarm or a hold would be
+        # a different order (keelson VehicleNavigation.crash_stop).
+        mav = _mock_mav()
+        op = _make_op(CrashStopRequest(), "crash_stop")
+        mavlink2keelson._handle_crash_stop(mav, _args(), op, 0)
+        mav.mav.command_long_send.assert_not_called()
+        resp = CrashStopResponse()
+        resp.ParseFromString(op.query.reply.call_args.args[1])
+        assert resp.result == CommandResult.COMMAND_RESULT_UNSUPPORTED
+        assert "emergency_stop" in resp.detail
 
 
 class TestEmergencyStop:
