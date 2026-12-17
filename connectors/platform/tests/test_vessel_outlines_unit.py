@@ -83,7 +83,8 @@ def test_named_outlines_are_published_and_follow_set_config(connector, monkeypat
         "rise/@v0/my_vessel/pubsub/vessel_outline_m/platform/geometry"
     ]
     assert tokens.return_value.undeclare.call_count == 1
-    assert connector.get_config() == config
+    # The stored configuration: get_config may add defaults to what it serves.
+    assert connector._config == config
 
     expected = {"waterline": WATERLINE, "complex_max": MAX_OUTLINE}
     assert put.call_count == len(expected)
@@ -118,8 +119,10 @@ def test_invalid_outline_is_rejected_before_it_replaces_configuration(
 ):
     previous = {"name": "Valid vessel"}
     connector.set_config(previous)
+    # As served, not as passed in: get_config may add defaults to what it serves.
+    served = connector.get_config()
     with pytest.raises(ValidationError):
         connector.set_config(
             {**previous, "vessel_outlines": {name: {"coordinates_m": points}}}
         )
-    assert connector.get_config() == previous
+    assert connector.get_config() == served
