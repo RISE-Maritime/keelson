@@ -356,7 +356,6 @@ if __name__ == "__main__":
     # Load and validate json config file
     try:
         initial_config = json.loads(args.config.read_text(encoding="UTF-8"))
-        _warn_about_calibration(initial_config)
         validate(initial_config, _load_schema())
         _config.update(initial_config)
     except json.JSONDecodeError:
@@ -367,6 +366,7 @@ if __name__ == "__main__":
             "The provided config file does not validate against the JSON schema!"
         )
         sys.exit(1)
+    _warn_about_calibration(initial_config)
 
     # Construct session
     logger.info("Opening Zenoh session...")
