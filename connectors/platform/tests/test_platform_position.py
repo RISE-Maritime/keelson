@@ -196,9 +196,11 @@ def test_invalid_heading_does_not_replace_config(connector, monkeypatch, heading
     original = {"position": dict(_POSITION)}
     monkeypatch.setattr(connector, "_config", {})
     connector.set_config(original)
+    # As served, not as passed in: get_config may add defaults to what it serves.
+    served = connector.get_config()
     with pytest.raises(ValidationError):
         connector.set_config({"position": {**_POSITION, "heading_deg": heading}})
-    assert connector.get_config() == original
+    assert connector.get_config() == served
 
 
 def test_surveyed_heading_follows_config_and_liveliness(connector, monkeypatch):
