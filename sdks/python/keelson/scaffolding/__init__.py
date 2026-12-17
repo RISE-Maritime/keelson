@@ -26,6 +26,14 @@ from .control_ownership import (
     check_exact_mapping,
     load_control_config,
 )
+from .discovery import (
+    Interface,
+    PlatformInfo,
+    Publication,
+    list_interfaces,
+    list_platforms,
+    list_publications,
+)
 from .emergency_stop import EmergencyStopLatch, LatchMismatch
 from .exceptions import suppress_exception
 from .liveliness import (
@@ -58,6 +66,12 @@ from .rpc import (
 from .signals import GracefulShutdown
 
 __all__ = [
+    "Interface",
+    "PlatformInfo",
+    "Publication",
+    "list_interfaces",
+    "list_platforms",
+    "list_publications",
     "add_common_arguments",
     "check_queue_backpressure",
     "create_zenoh_config",
