@@ -20,14 +20,62 @@ With:
 * `entity_id` being a unique id representing an entity within the realm (Normally the platform name ei. landkrabban, masslab, logging_pc_one)
 * `...` are specific key levels depending on the messaging pattern, these are further described below.
 
-> **NOTE:** Without exceptions, keys should adhere to `snake_case` style.
+### Simulated and replayed entities
+
+Simulated and replayed data use the same wire shapes as live data, so the
+**entity is the only tell**, and it is the one place the difference is written:
+
+* **Simulated:** anything a simulator authors publishes under entity
+  `sim-<name>`, including the simulator's own scenario or control entity
+  (`sim-usv-alpha`, `sim-slipway`).
+* **Replayed:** a replay republishes each recorded key under
+  `rec-<recorded entity>` (`sf18` → `rec-sf18`, `sim-usv-alpha` →
+  `rec-sim-usv-alpha`). The rewrite is idempotent: an entity that already
+  starts with `rec-` is not prefixed again, so `rec-rec-…` never occurs. The
+  MCAP replayer does this by default (`mcap2keelson --entity-prefix`, default
+  `rec-`).
+* **Instance:** a per-developer or per-run instance goes *after* the prefix:
+  `sim-<instance>-<name>`, e.g. `sim-dev1-usv-alpha`.
+* **Source:** `source_id` names the producer (§2.1.1) and never carries a
+  simulation or replay tag. A simulator publishes as itself (`slipway`,
+  `sitl`), not as `sim`; a replay keeps the recorded source unchanged and adds
+  no `/replay` chunk.
+* **Realm:** simulated and replayed entities live in the deployment's realm,
+  next to the live ones. A separate realm is not a marker.
+
+A consumer that needs to tell live from simulated or replayed data reads the
+entity prefix; nothing may branch on the source.
+
+> **NOTE:** Keys should adhere to `snake_case` style. The one accepted exception
+> is the `entity_id` chunk, which may be hyphenated: the `sim-` and `rec-`
+> prefixes above, and hyphenated platform names such as `srv-herakles`, are
+> valid entity ids.
 
 > **NOTE:** [Verbatim chunks](https://zenoh.io/blog/2024-04-30-zenoh-electrode/) allows some key spaces to be hermetically sealed from each other. Any chunk that starts with `@` is treated as a verbatim chunk, and can only be matched by an identical chunk. In general, verbatim chunks are useful in ensuring that `*` and `**` accidentally match chunks that are not supposed to be matched. A common case is API versioning where `@v1` and `@v2` should not be mixed or at least explicitly selected.
+
+> **NOTE:** Before 0.4.0 the version chunk was the plain `v0` (`{realm}/v0/...`). That form is unsupported, and no wildcard on one form matches the other; see [Key-expression migration](key-expression-migration.md).
 
 
 ### Publish, Subscribe & RPC (Queryable)
 
 RPC stands for remote procedure call and refers to the queryables in zenoh. So both connectors and processors can use both pubsub and rpc (queryables) depending on how the api is designed.
+
+### Executors and acts
+
+An **executor** is a source that turns what it receives on the bus into effect outside the bus: on actuators, propulsion, steering, payload machinery, or another control system it commands. Being an executor is a property of an effect, not of a process. `mavlink2keelson` is an executor for the axes it drives and for the orders it forwards to the autopilot, and a producer for the telemetry it publishes. A bridge that forwards into a control network (autopilot PGNs on NMEA 2000) is an executor. Recorders, displays, processors that publish only to the bus, and bridges into systems that do not act are not. The test: if this process stopped, would something outside the bus stop being driven?
+
+A **connection** binds one stream, by its exact key (subject and `source_id`, no wildcards), to one effect of an executor. A mapping of a control axis to a joystick stream is a connection. "All joysticks" is not.
+
+An **act** is an RPC call that changes what an executor does: making or removing a connection, an order, a mode change.
+
+1. Publishing is unrestricted. Nothing published has effect by itself.
+2. An executor MUST act on a stream only while a connection to it is in force.
+3. A connection is made in one of two ways only: by deployment config read at startup, or by an act. An executor MUST NOT make one by itself: no default subscriptions, no discovery, no wildcards. Config is a connection made by whoever deploys the vessel, fixed for the life of the process.
+4. An executor MUST publish the connections in force that drive its outputs, on change and at a regular rate, so that recordings show what was driving it. Where it keeps control ownership, its `control_ownership` state carries them (`protocols/control_ownership.yaml`). Connections that only inform a control system (sensor injection) are exempt.
+5. An executor MAY restrict who may perform an act, by the `caller` attachment (§3.8). The emergency stop MUST NOT be restricted. Other emergency acts that steer (crash stop and similar manoeuvres) are orders like any other, and MAY be restricted.
+6. Every executor MUST serve `emergency_stop/v1` (`protocols/emergency_stop.yaml`). On STOP it latches, removes every connection made by an act, ends every standing order, cuts its outputs and publishes its stop state. Connections made by config stay (rule 3), but while latched its output gate keeps anything they carry from reaching the cut outputs. RESET restores nothing: connections made by an act are made again by an act, an ended order does not resume (rule 8), and connections made by config act again.
+7. A stream connected to an executor is trusted as named. Where that is not enough, a static Zenoh ACL on `put` restricts who may publish on its key. Keelson guards who connects a stream, not who publishes on it.
+8. A displaced order MUST NOT resume by itself. An order that has stopped driving the outputs, because a stream took over from it, a newer order replaced it or a stop ended it, takes effect again only by a new order, or by an act that explicitly resumes it, such as selecting the mode that follows it. Arming, removing or losing the stream that displaced it, and RESET do not.
 
 ## 2. PUBSUB - Publish- Subscribe messaging
 
@@ -112,7 +160,11 @@ clears neither bar of §2.1.3).
   carry an instance field, and a connector translating them passes it on rather
   than interpreting it.
 * A **name** is for a producer that genuinely holds one — a configuration file,
-  or a simulator authoring its own vessel. **A connector MUST NOT infer `port`
+  or a simulator authoring its own vessel. The name is the producer's choice of
+  device name, not a simulation marker: a simulator publishing two rudders on
+  `sim-usv-alpha` writes `.../rudder_angle_deg/slipway/port` and
+  `.../rudder_angle_deg/slipway/starboard`, where `slipway` is the producer and
+  the entity already says the data is simulated (§1). **A connector MUST NOT infer `port`
   from instance 0.** The numbering belongs to whoever installed the devices, not
   to the standard, and a guessed side produces a plausible key that no consumer
   can detect as wrong.
@@ -240,7 +292,7 @@ The main design principles behind this scheme are:
 
 A subject fixes the meaning of a value; `source_id` carries its origin and referent. Values that differ in meaning are different subjects. Everything published on one subject is interchangeable in meaning, though it may differ in quality. An ordered heading and a measured heading are the same data with a different meaning, so they are two subjects: a setpoint published on the measurement's subject would read as a perfect, noise-free sensor.
 
-The setpoint's subject is **`<measurement subject>_setpoint`**: a controller's active reference value for that measurement, published by the executor — the controller holding the reference in force — never by a client of the RPC that ordered it. Same type, unit and sign as the measurement; the suffix follows the unit (`thrust_pct` / `thrust_pct_setpoint`). No other suffixes by analogy.
+The setpoint's subject is **`<measurement subject>_setpoint`**: a controller's active reference value for that measurement, published by the executor (§1, "Executors and acts") — the controller holding the reference in force — never by a client of the RPC that ordered it. Same type, unit and sign as the measurement; the suffix follows the unit (`thrust_pct` / `thrust_pct_setpoint`). No other suffixes by analogy.
 
 The executor MUST republish a setpoint at a regular rate, unchanged or not, while it is in force, and MUST stop when it no longer is: an autopilot in standby holds no heading and publishes none. A consumer MUST treat a setpoint it has not heard within its own staleness limit as no setpoint. Silence does not say why — standby, a stalled executor or a lost link — and a consumer that needs to know reads the executor's presence (§5.1) and its mode. The subject's liveliness token stays up throughout, declaring capability as on any other subject (§5.2).
 
@@ -285,6 +337,8 @@ A latitude/longitude pair is modelled by *what it claims*, not by which transpor
 > **The test:** *does this position carry measurement context (covariance, frame, fix quality) that a consumer could act on?* **Yes** → observation → `foxglove.LocationFix`. **No** → referent → `keelson.Coordinate`. The transport is irrelevant — both types are legal on pubsub and RPC alike; there is exactly one `Coordinate` in the system, and every interface or subject that needs a referent position references it rather than declaring its own. Waypoints are the level above and there are deliberately two — `keelson.Waypoint` (route plan artifact) and `keelson.MissionWaypoint` (autopilot mission step); both build on the one `Coordinate`. See §6.8 item 5.
 
 > **NOTE:** free map rendering in Foxglove Studio is not a reason to model a plan as `LocationFix`. Conversion for display belongs at the visualization edge (e.g. the Foxglove bridge converting a route to foxglove types for drawing), not in the domain model.
+
+**Where a fix is measured.** On an own-ship `LocationFix`, `frame_id` names the frame in the publishing platform's `frame_transforms` at whose origin the fix was measured, and is empty when the publisher does not know that frame.
 
 The whole rule in one table:
 
@@ -471,7 +525,38 @@ The intent: a consumer that sees an interface liveliness token can call any proc
 
 The natural design pressure: keep interfaces cohesive and small. Before adding a procedure to an existing interface, apply the co-implementation test — would every existing source serving this interface be able to implement the new procedure meaningfully, including a clean UNSUPPORTED reply? If not, it belongs in a separate interface. If a subset of procedures would naturally be implemented by a different *kind* of source than the rest, split the interface rather than forcing sources to advertise a surface that is mostly UNSUPPORTED noise.
 
+### 3.7 Calling every responder
+
+A caller MAY address every source serving a procedure on an entity in one call, by putting a wildcard in the responder slot:
+
+```
+{base_path}/@v0/{entity_id}/@rpc/{interface}/{version}/{procedure}/**
+```
+
+Such a call MUST be issued with `QueryTarget.ALL` and `ConsolidationMode.NONE`. Every queryable is declared `complete`, and the default target only promises to reach the best match, which across routers may be a single source. Consolidation could merge replies that belong to different sources.
+
+The caller collects replies until its own timeout. A responder may reply only after acting, so the timeout bounds which replies the caller sees, not what the responders do. Each reply's key names the source that answered. To tell which sources did not answer, the caller compares the repliers with the interface's liveliness tokens (§3.5). A missing reply is a fault to surface, as in §3.6.
+
+The first user is `emergency_stop/v1` (`protocols/emergency_stop.yaml`), whose callers SHOULD wait at least 5 s.
+
+### 3.8 The RPC attachment
+
+A caller MAY attach a map of string keys to string values to any RPC query, serialized in the zenoh-ext format:
+
+| Binding | Write | Read |
+| --- | --- | --- |
+| Python | `zenoh.ext.z_serialize(dict)` (`keelson.scaffolding.encode_rpc_attachment`, map from `keelson.caller_attachment`) | `zenoh.ext.z_deserialize(dict[str, str], …)` (`RpcOp.attachment`) |
+| TypeScript | `zserialize(map, ZS.map(ZS.string(), ZS.string()))` from `@eclipse-zenoh/zenoh-ts/ext` | `zdeserialize(ZD.map(ZD.string(), ZD.string()), …)` |
+| Rust | `zenoh_ext::z_serialize(&HashMap<String, String>)` | `zenoh_ext::z_deserialize::<HashMap<String, String>>` |
+
+Keys are defined by this section. A server MUST ignore keys it does not know, and MUST treat an attachment it cannot decode as no attachment. The attachment is not recorded: storages and recorders drop it, so whatever must be on record goes in the events a protocol publishes.
+
+**`caller`**: the calling process's own keelson identity, `{entity_id}/{source_id}` (`roc-gbg/console/2`, `sv-aurora/nav`): at least two chunks, each of lowercase letters, digits, `_`, `-` and `.`. Valid callers are the entities and sources of the realm: there is no other list of them. A server that allows or ranks callers names an entity or an entity/source in its lists and matches chunk by chunk, as keys are matched: the entry `roc-gbg` covers `roc-gbg/console/2`, but not `roc-gbg2/console/2`. A value that is not a valid identity is treated as no caller. It is a claim: Zenoh does not tell a queryable who sent a query, and keelson does not authenticate it. A server SHOULD log it (`serve_rpc` does). A procedure that restricts who may call it MUST refuse a call without it, or from a caller it does not allow, with `ErrorResponse` `PERMISSION_DENIED`. Authentication, when added, attests the same identity.
+
+**`operator`**: the person at the caller (`carl`), for the audit trail. Optional. A server MUST NOT grant or refuse anything on it: authority sits with the station, and persons at one station share it.
+
 ## 4. Message definition specification
+
 
 Most messages include a timestamp field, following the [Google Protobuf Timestamp specification](https://protobuf.dev/reference/protobuf/google.protobuf/#timestamp). The primary timestamp represents the system time of the logging computer. If synchronization with, or tracking of, other timekeeping devices or systems is logged with subject `time`.
 
@@ -1529,7 +1614,9 @@ sections, in this order:
    transitions. A state is recognised by one payload field having one value or
    being set/unset, or is derived and says how. A transition names the action
    that causes it; the action must be able to produce the target state. The
-   proto default is never a state. The field may be a dotted path into a
+   proto default is never a state, except in an as-built protocol whose
+   published enum already made it one: that state says so with `default_ok:`
+   and why, because renumbering a shipped enum breaks the wire. The field may be a dotted path into a
    repeated message (`containers.state`), which makes one lifecycle per
    element. A transition with no `to` ends the record: its action is the
    subject's own publish that no longer carries it.

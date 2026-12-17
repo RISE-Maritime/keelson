@@ -24,6 +24,10 @@ Connector-specific context (session, args, a device proxy, ...) is bound
 with :func:`functools.partial` or closures; the dispatcher itself is
 context-free.
 
+Callers may attach a string map to a query (protocol-specification.md §3.8);
+the dispatcher decodes it into :attr:`RpcOp.attachment`, and
+:attr:`RpcOp.caller` names who claims to be calling.
+
 Threading: zenoh-python runs each queryable's callback on its own dedicated
 thread, so different procedures execute concurrently while calls to the
 same procedure serialise. Long-running handlers therefore never block
@@ -33,7 +37,10 @@ telemetry, but must still be thread-safe against each other.
 import logging
 import time
 import traceback
+from types import MappingProxyType
 from typing import Any, Callable, Mapping, NamedTuple, Optional
+
+import zenoh.ext
 
 import keelson
 from keelson.interfaces.ErrorResponse_pb2 import ErrorResponse
@@ -74,6 +81,35 @@ class ReplyTracker:
         return getattr(self._query, name)
 
 
+_NO_ATTACHMENT: Mapping[str, str] = MappingProxyType({})
+
+
+def encode_rpc_attachment(attachment: Mapping[str, str]) -> bytes:
+    """Serialize an RPC attachment (§3.8): a map of string keys to string
+    values in the zenoh-ext format, readable from every Zenoh binding.
+    Raises ``TypeError`` on a key or value that is not a ``str``."""
+    for key, value in attachment.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise TypeError(
+                f"RPC attachment keys and values must be str, got {key!r}: {value!r}"
+            )
+    return bytes(zenoh.ext.z_serialize(dict(attachment)).to_bytes())
+
+
+def decode_rpc_attachment(data) -> Mapping[str, str]:
+    """Decode an RPC attachment (``zenoh.ZBytes``, a bytes-like object or
+    ``None``). An absent or undecodable attachment is an empty map (§3.8)."""
+    if data is None:
+        return _NO_ATTACHMENT
+    try:
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            data = zenoh.ZBytes(bytes(data))
+        return MappingProxyType(zenoh.ext.z_deserialize(dict[str, str], data))
+    except Exception:
+        logger.debug("Undecodable RPC attachment; treated as none", exc_info=True)
+        return _NO_ATTACHMENT
+
+
 class RpcOp(NamedTuple):
     """One in-flight RPC call, as seen by a handler."""
 
@@ -81,6 +117,20 @@ class RpcOp(NamedTuple):
     procedure: str
     reply_key: str
     request_bytes: bytes
+    # The decoded RPC attachment (§3.8); empty when absent or undecodable.
+    attachment: Mapping[str, str] = _NO_ATTACHMENT
+
+    @property
+    def caller(self) -> Optional[str]:
+        """The calling process (``"{entity_id}/{source_id}"``), or None when
+        absent or not a valid identity. A claim: nothing authenticates it."""
+        caller = self.attachment.get(keelson.ATTACHMENT_CALLER)
+        return caller if keelson.is_valid_caller(caller) else None
+
+    @property
+    def operator(self) -> Optional[str]:
+        """The person at the caller, for the audit trail only, or None."""
+        return self.attachment.get(keelson.ATTACHMENT_OPERATOR) or None
 
     def reply_ok(self, response=b"") -> None:
         """Reply successfully with ``response`` (a protobuf message or
@@ -113,6 +163,33 @@ def reply_err(
         logger.exception("Failed to reply_err on RPC")
 
 
+def _printable(text: str) -> str:
+    """``text`` with non-printable characters escaped, so a caller cannot
+    forge or split audit-log lines."""
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
+def _by(attachment: Mapping[str, str]) -> str:
+    """Audit-log suffix naming the caller (and any other attachment keys),
+    escaped: the attachment is caller-supplied."""
+    if not attachment:
+        return ""
+    caller = attachment.get(keelson.ATTACHMENT_CALLER)
+    operator = attachment.get(keelson.ATTACHMENT_OPERATOR)
+    named = (keelson.ATTACHMENT_CALLER, keelson.ATTACHMENT_OPERATOR)
+    others = {
+        _printable(k): _printable(v) for k, v in attachment.items() if k not in named
+    }
+    text = f" by {_printable(caller)}" if caller is not None else ""
+    if operator:
+        text += f" ({_printable(operator)})"
+    if others:
+        text += f" {others}"
+    return text
+
+
 def _make_dispatcher(
     procedure: str,
     reply_key: str,
@@ -134,7 +211,12 @@ def _make_dispatcher(
                 summary = "<unparseable>"
         else:
             summary = ""
-        log.info("[RPC] %s(%s) called", procedure, summary)
+        try:
+            attachment = decode_rpc_attachment(query.attachment)
+        except Exception:
+            attachment = _NO_ATTACHMENT
+        by = _by(attachment)
+        log.info("[RPC] %s(%s) called%s", procedure, summary, by)
 
         tracker = ReplyTracker(query)
         op = RpcOp(
@@ -142,6 +224,7 @@ def _make_dispatcher(
             procedure=procedure,
             reply_key=reply_key,
             request_bytes=request_bytes,
+            attachment=attachment,
         )
         t0 = time.perf_counter()
         try:
@@ -152,12 +235,13 @@ def _make_dispatcher(
         dur_ms = (time.perf_counter() - t0) * 1000.0
 
         if tracker.ok:
-            log.info("[RPC] %s(%s) -> OK in %.1fms", procedure, summary, dur_ms)
+            log.info("[RPC] %s(%s)%s -> OK in %.1fms", procedure, summary, by, dur_ms)
         elif tracker.err_code is not None:
             log.info(
-                "[RPC] %s(%s) -> ERR(%s): %s in %.1fms",
+                "[RPC] %s(%s)%s -> ERR(%s): %s in %.1fms",
                 procedure,
                 summary,
+                by,
                 tracker.err_code,
                 tracker.err_text,
                 dur_ms,
@@ -165,9 +249,10 @@ def _make_dispatcher(
         else:
             # Handler returned without replying — shouldn't happen, flag it.
             log.warning(
-                "[RPC] %s(%s) handler returned without reply in %.1fms",
+                "[RPC] %s(%s)%s handler returned without reply in %.1fms",
                 procedure,
                 summary,
+                by,
                 dur_ms,
             )
 

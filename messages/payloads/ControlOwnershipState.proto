@@ -1,0 +1,66 @@
+syntax = "proto3";
+
+import "google/protobuf/timestamp.proto";
+import "Holder.proto";
+
+package keelson;
+
+// Who controls one control group of an executor, published by the executor
+// itself on `control_ownership/{executor}/{group}` on every change and
+// periodically. The executor is the only writer. See
+// protocols/control_ownership.yaml and the `control_ownership/v1` interface.
+message ControlOwnershipState {
+  // The control group: a set of resources (axes, procedures) on this
+  // executor that change owner together.
+  string group = 1;
+
+  // The current owner. Unset: nobody, and the group follows nothing.
+  Holder owner = 2;
+
+  // When the current owner got control.
+  google.protobuf.Timestamp since = 3;
+
+  // Set by the owner: a request is then granted at once, without consent.
+  bool takeover_allowed = 4;
+
+  // A request waiting for the owner's consent.
+  message Pending {
+    Holder requester = 1;
+    string request_id = 2;
+    google.protobuf.Timestamp expires_at = 3;
+  }
+  // Unset: nothing pending.
+  Pending pending = 5;
+
+  message Axis {
+    string name = 1;
+
+    // The stream connected to this axis now, as a full pubsub key. Empty:
+    // none.
+    string source_key = 2;
+
+    enum Input {
+      INPUT_UNSPECIFIED = 0;
+      INPUT_NONE = 1;   // nothing connected
+      INPUT_LIVE = 2;   // samples arriving within the executor's window,
+                        // or connected less than that window ago
+      INPUT_STALE = 3;  // connected, but silent for longer than the window
+    }
+    Input input = 3;
+    google.protobuf.Timestamp input_since = 4;
+
+    // What the executor does while the input is stale, from its config.
+    enum OnStale {
+      ON_STALE_UNSPECIFIED = 0;
+      ON_STALE_HOLD = 1;     // repeat the last value
+      ON_STALE_NEUTRAL = 2;  // drive to neutral, within the slew limit
+    }
+    OnStale on_stale = 5;
+  }
+  repeated Axis axes = 6;
+
+  // Who gets control when an axis stays stale for `fallback_after_s`. Unset:
+  // nobody.
+  Holder fallback_owner = 7;
+  float fallback_after_s = 8;
+}

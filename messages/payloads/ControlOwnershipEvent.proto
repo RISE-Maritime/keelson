@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+import "Holder.proto";
+
+package keelson;
+
+// One change of control, of input state, or one refused call, published by
+// the executor on `control_ownership_event/{executor}`. The Envelope's
+// `enclosed_at` gives the time. See protocols/control_ownership.yaml.
+message ControlOwnershipEvent {
+  string group = 1;
+
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_HANDOVER = 1;   // with the owner's consent, or to an unowned group
+    KIND_TAKEOVER = 2;   // by rank, without consent
+    KIND_REFLEX = 3;     // to the fallback owner after lasting stale input
+    KIND_RELEASE = 4;    // released by the owner, to the fallback owner or nobody
+    KIND_REFUSED = 5;    // a call by a ranked caller refused; `by` is the caller, `reason` why
+    KIND_EXPIRED = 6;    // a pending request timed out, or control moved to another
+    KIND_DECLINED = 7;   // a pending request refused by the owner
+    KIND_CANCELLED = 8;  // a pending request withdrawn by the requester
+    KIND_STALE = 9;      // an axis went stale; `reason` names it
+    KIND_LIVE = 10;      // an axis came back; `reason` names it
+  }
+  Kind kind = 2;
+
+  Holder from = 3;  // the owner before; unset if nobody
+  Holder to = 4;    // the owner after; unset if nobody
+  Holder by = 5;    // who asked; unset when the executor acted by itself
+  string request_id = 6;
+  string reason = 7;
+}

@@ -549,6 +549,12 @@ it. On a boat — and any ArduPilot Rover vehicle — it does this with a
 forced disarm, because Rover firmware has no flight-termination command;
 other vehicle classes use `MAV_CMD_DO_FLIGHTTERMINATION`. Use sparingly.
 
+The connector also serves `emergency_stop/v1`, which latches: after a stop
+it drops every control-axis connection and refuses every command except
+reads until a `reset` that names the stop. One call stops every executor on
+the vessel; see `protocols/emergency_stop.yaml`. The legacy
+`vehicle_lifecycle/v1` `emergency_stop` feeds the same latch.
+
 There is no `reboot` RPC. To reboot or shut down the autopilot, use the
 `send_command_long` escape hatch with `MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN`
 (command `246`, `param1=1` reboot / `2` shutdown / `3` bootloader). The
