@@ -8,6 +8,8 @@ The `Javascript/Typescript` SDK is available from [NPM](https://www.npmjs.com/pa
 
 Further, the [`zenoh-cli`](https://pypi.org/project/zenoh-cli) (also written in `Python`) can be of great help to probe an existing `Zenoh` infrastructure. `keelson` provides a plugin to `zenoh-cli`(part of the `Python` SDK) to enhance `zenoh-cli` with an understanding of its well-known subjects and protobuf types.
 
+Anything beyond peers on one network needs a Zenoh router: see [Running a Zenoh router for keelson](zenoh-router.md).
+
 ## Examples
 
 === "Python"
@@ -77,11 +79,11 @@ Further, the [`zenoh-cli`](https://pypi.org/project/zenoh-cli) (also written in 
     # (e.g. AIS-tracked vessels). The pubsub/** wildcard alone does not cross
     # the verbatim @target chunk. See protocol specification §2.1.3.
     sub_own = session.declare_subscriber(
-        "my_realm/v0/my_vessel/pubsub/**",
+        "my_realm/@v0/my_vessel/pubsub/**",
         on_sample,
     )
     sub_targets = session.declare_subscriber(
-        "my_realm/v0/my_vessel/pubsub/**/@target/**",
+        "my_realm/@v0/my_vessel/pubsub/**/@target/**",
         on_sample,
     )
 
