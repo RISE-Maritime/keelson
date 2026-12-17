@@ -171,6 +171,18 @@ def test_enclose_from_lon_lat_with_timestamp():
     assert payload.timestamp.ToNanoseconds() == test_timestamp
 
 
+def test_enclose_from_lon_lat_frame_id_defaults_to_empty():
+    """No frame_id unless the caller knows the sensor frame (spec §2.2.1)."""
+    _, _, payload_bytes = keelson.uncover(enclose_from_lon_lat(11.5, 48.1))
+    assert LocationFix.FromString(payload_bytes).frame_id == ""
+
+
+def test_enclose_from_lon_lat_carries_frame_id():
+    result = enclose_from_lon_lat(11.5, 48.1, frame_id="usv/gnss_aft")
+    _, _, payload_bytes = keelson.uncover(result)
+    assert LocationFix.FromString(payload_bytes).frame_id == "usv/gnss_aft"
+
+
 def test_enclose_from_lon_lat_without_timestamp():
     """Test enclose_from_lon_lat defaults to current time."""
     test_lon = -122.4194
@@ -236,3 +248,61 @@ def test_enclose_from_timestamp_without_timestamp():
 
     assert payload.value.ToNanoseconds() == test_value_ns
     assert before <= payload.timestamp.ToNanoseconds() <= after
+
+
+# ---------------------------------------------------------------------------
+# The two clocks: payload.timestamp is the sample's, enclosed_at the envelope's
+# ---------------------------------------------------------------------------
+
+import pytest  # noqa: E402
+
+PAST = 1_700_000_000_000_000_000  # a recording's epoch, far from now (2023-11-14)
+
+HELPERS = [
+    pytest.param(
+        lambda **kw: enclose_from_bytes(b"x", **kw), TimestampedBytes, id="bytes"
+    ),
+    pytest.param(
+        lambda **kw: enclose_from_integer(5, **kw), TimestampedInt, id="integer"
+    ),
+    pytest.param(
+        lambda **kw: enclose_from_float(1.5, **kw), TimestampedFloat, id="float"
+    ),
+    pytest.param(
+        lambda **kw: enclose_from_string("s", **kw), TimestampedString, id="string"
+    ),
+    pytest.param(
+        lambda **kw: enclose_from_lon_lat(11.9, 57.7, **kw), LocationFix, id="lon_lat"
+    ),
+    pytest.param(
+        lambda **kw: enclose_from_timestamp(PAST, **kw),
+        TimestampedTimestamp,
+        id="timestamp",
+    ),
+]
+
+
+@pytest.mark.parametrize("make, payload_type", HELPERS)
+def test_enclosed_at_given_is_the_envelope_time(make, payload_type):
+    """A simulator or replay encloses at its own time and says so."""
+    _, enclosed_at, payload_bytes = keelson.uncover(
+        make(timestamp=PAST, enclosed_at=PAST)
+    )
+    payload = payload_type()
+    payload.ParseFromString(payload_bytes)
+
+    assert enclosed_at == PAST
+    assert payload.timestamp.ToNanoseconds() == PAST
+
+
+@pytest.mark.parametrize("make, payload_type", HELPERS)
+def test_enclosed_at_omitted_stays_on_the_wall_clock(make, payload_type):
+    """Unchanged default: a historical sample time never moves the envelope time."""
+    before = time.time_ns()
+    _, enclosed_at, payload_bytes = keelson.uncover(make(timestamp=PAST))
+    after = time.time_ns()
+    payload = payload_type()
+    payload.ParseFromString(payload_bytes)
+
+    assert before <= enclosed_at <= after
+    assert payload.timestamp.ToNanoseconds() == PAST
