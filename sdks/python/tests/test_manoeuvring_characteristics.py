@@ -61,6 +61,21 @@ def test_every_measured_figure_is_optional():
                 ), f"{message.DESCRIPTOR.name}.{field.name} must be optional"
 
 
+def test_fuel_is_a_rate_and_a_capacity_and_endurance_is_derived():
+    """Hours and range at an order are capacity over rate, times speed: computed by
+    the reader, so they cannot disagree with the figures they come from."""
+    m = _example()
+    row = m.speed_table[0]
+    assert not row.HasField("fuel_rate_lph"), "a rate nobody measured is absent"
+    assert not m.condition.HasField("fuel_capacity_l")
+    row.fuel_rate_lph = 6.2
+    m.condition.fuel_capacity_l = 120.0
+    hours = m.condition.fuel_capacity_l / row.fuel_rate_lph
+    assert round(hours * row.speed_knots) == 213
+    names = {f.name for f in M.SpeedRow.DESCRIPTOR.fields}
+    assert not {"endurance_h", "range_nm", "hours"} & names
+
+
 def test_provenance_is_structural_and_unspecified_is_zero():
     assert M.Provenance.KIND_UNSPECIFIED == 0
     assert M().provenance.kind == M.Provenance.KIND_UNSPECIFIED
