@@ -1,0 +1,81 @@
+syntax = "proto3";
+
+package keelson;
+
+import "google/protobuf/timestamp.proto";
+import "VhfRadioState.proto";
+
+// One thing that happened on a VHF radio, or on a channel: the radio's log.
+//
+// Roles and rules: protocols/vhf_radio.yaml.
+//
+// Append-only. VhfRadioState says what the radio is doing; this says what it
+// did and when, so a recording holds every key-up, every channel change and
+// every refusal even when they were shorter than the state's heartbeat.
+//
+// TWO PUBLISHERS, TWO PLANES.
+//
+//   - The radio publishes what a radio can know about itself, under its own
+//     key: rise/@v0/<station>/pubsub/vhf_event/<radio_id>. Channel changes,
+//     grants, refusals, releases, the start and end of its transmissions and
+//     of what it receives.
+//   - A simulator may also publish what only the world knows -- that two
+//     radios transmitted on one channel at once -- under its own truth source.
+//     A real radio cannot tell it was doubled, so COLLISION_* never comes from
+//     a radio.
+//
+// Audio is not here. The audio itself travels as media (vhf_radio/v1
+// open_audio); this is the record of it.
+message VhfEvent {
+  // When it happened, on the publisher's clock.
+  google.protobuf.Timestamp timestamp = 1;
+
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_CHANNEL_CHANGED = 1;
+    KIND_PTT_GRANTED = 2;
+    // A request_ptt the radio refused; `note` says why.
+    KIND_PTT_DENIED = 3;
+    // A grant ended; `reason` says how.
+    KIND_PTT_RELEASED = 4;
+    // The radio put audio on the air / stopped doing so.
+    KIND_TX_STARTED = 5;
+    KIND_TX_ENDED = 6;
+    // A carrier from another radio appeared / went on this radio's channel.
+    KIND_RX_STARTED = 7;
+    KIND_RX_ENDED = 8;
+    // Truth only: two or more radios transmitting on one channel at once.
+    KIND_COLLISION_STARTED = 9;
+    KIND_COLLISION_ENDED = 10;
+    KIND_AUDIO_OPENED = 11;
+    KIND_AUDIO_CLOSED = 12;
+  }
+  Kind kind = 2;
+
+  // The radio it happened to (its source_id). For a collision, the radios
+  // involved are in `radio_ids` instead and this is empty.
+  string radio_id = 3;
+  // The channel it happened on: for CHANNEL_CHANGED, the new one.
+  uint32 channel = 4;
+  // For CHANNEL_CHANGED, the channel before.
+  uint32 previous_channel = 5;
+
+  // The client that caused it, when one did.
+  string client_id = 6;
+  string grant_id = 7;
+  // For PTT_RELEASED.
+  VhfReleaseReason reason = 8;
+
+  // For COLLISION_*: every radio transmitting on the channel, as
+  // "<entity_id>/<radio_id>".
+  repeated string radio_ids = 9;
+
+  // The session it happened in (see VhfRadioState.session_id).
+  string session_id = 10;
+  // A simulator's own time at the event, when there is one. Unset for a
+  // physical radio.
+  google.protobuf.Timestamp simulation_time = 11;
+
+  // Free text, for a refusal's reason or anything a reader needs.
+  string note = 12;
+}
