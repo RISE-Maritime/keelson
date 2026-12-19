@@ -6,7 +6,8 @@ package keelson;
 
 // A ship's manoeuvring characteristics: the wheelhouse poster of IMO A.601(15) Appendix 2, and the
 // standard manoeuvres of IMO MSC.137(76) behind it — turning circles, zig-zags, stopping, and the
-// speed she makes at each engine order, in one loading condition, with where they came from.
+// speed she makes and the fuel she burns at each engine order, in one loading condition, with
+// where they came from.
 //
 // WHAT ALREADY EXISTS, AND WHY NONE OF IT COVERS THIS.
 //
@@ -74,6 +75,9 @@ message ManoeuvringCharacteristics {
     optional double displacement_t = 2;
     optional double draught_fwd_m = 3;
     optional double draught_aft_m = 4;
+    // Usable fuel she carries in this condition, litres: what her endurance at each speed in
+    // `speed_table` is reckoned on (fuel_capacity_l / fuel_rate_lph hours).
+    optional double fuel_capacity_l = 5;
   }
   Condition condition = 4;
 
@@ -131,6 +135,13 @@ message ManoeuvringCharacteristics {
     optional double shaft_rpm = 2;
     optional double pitch_pct = 3;
     optional double speed_knots = 4;
+    // What she burns at this order, litres per hour, all engines together.
+    //
+    // ENDURANCE IS DERIVED, NOT CARRIED. Hours at this order are condition.fuel_capacity_l over
+    // this rate, and range is those hours times speed_knots. A consumer computes them, so they
+    // cannot disagree with the two figures they come from, and an operator may reckon them on
+    // the fuel actually aboard rather than the condition's capacity.
+    optional double fuel_rate_lph = 5;
   }
   repeated SpeedRow speed_table = 8;
 }
