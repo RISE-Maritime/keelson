@@ -394,6 +394,7 @@ invariants:
     keeps the conn from every station for good — handing it the conn becomes
     one-way. It may decline a request from another automated controller; an
     operator's it grants.
+  - "A turn on a course or heading order (GuidanceOrder.turn: turn_radius_m or rate_of_turn_degps) says how she turns onto it, not where she goes: the course or heading ordered is the same, and the responder restates the turn it accepted in NavigationState.guidance_order."
   - "A repeating track (GuidanceOrder.track.repeat) sails the route as a circuit, closing from its last waypoint to its first on the last waypoint's leg: arrival at the last waypoint never ends the voyage. The route edition is the same open sequence; the order, not the route, says it repeats."
   - "A cross-track offset and reverse travel are temporary ways to sail the SAME route edition (GuidanceOrder.track): never a new route, a new edition or a reroute. The route monitor measures against the direction she actually sails, and SUB_MODE_TRACK still describes her."
   - "Settings tune how the process carries out orders. `set_settings` never moves the conn, changes the voyage or gives an order, and a request is applied whole or not at all."

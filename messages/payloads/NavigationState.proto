@@ -180,4 +180,14 @@ message GuidanceOrder {
   // legs' planned speeds rather than a fixed speed. At most one of speed_knots and
   // speed_plan_factor; both absent is the plan's own speed.
   optional double speed_plan_factor = 9;
+
+  // How she turns onto a `course_over_ground_deg` or `heading_deg` order: on a circle of this radius, or at this rate
+  // of turn. At most one, each greater than zero. A radius is the curve she sails over the ground at the speed she has
+  // (rate of turn = speed / radius), so the turn an operator is shown on the chart is the turn she makes. Absent: the
+  // responder's own way of turning. Ignored by every other order, and restated in NavigationState.guidance_order as it
+  // was accepted, so a station can tell a responder that took it from one that did not.
+  oneof turn {
+    double turn_radius_m = 10;
+    double rate_of_turn_degps = 11;
+  }
 }
