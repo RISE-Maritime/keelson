@@ -7,6 +7,7 @@ import "foxglove/LocationFix.proto";
 import "foxglove/GeoJSON.proto";
 import "Coordinate.proto";
 import "Severity.proto";
+import "Altitude.proto";
 
 package keelson;
 
@@ -525,6 +526,13 @@ message Waypoint {
   // Free-form notes attached to this waypoint.
   string note = 12;
 
+  // The height to pass this waypoint at, with its datum: a route flown by an
+  // aircraft is planned in three dimensions. Unset on a surface vessel's
+  // route, which is at the surface by definition. Between two waypoints the
+  // planned height changes linearly with distance along the leg, within the
+  // leg's `altitude_min` / `altitude_max` and climb and descent rates.
+  Altitude altitude = 13;
+
   Extensions extensions = 99;
 }
 
@@ -596,6 +604,19 @@ message Leg {
   reserved "mast_head_m";  // Vessel attribute, not a leg attribute. Use
                            // keelson.Voyage vessel dimensions or
                            // keelson.RouteInfo.vessel_air_draft_m instead.
+
+  // Vertical corridor for an aircraft's leg: the height band it must keep
+  // between this waypoint and the next, the vertical twin of the XTD limits.
+  // Each carries its own datum. Unset means no bound on that side; a surface
+  // vessel's leg sets neither. A waypoint's `altitude` outside the band is a
+  // route issue for validate_route to report.
+  Altitude altitude_min = 61;
+  Altitude altitude_max = 62;
+
+  // Fastest climb and descent planned on this leg, metres per second, > 0.
+  // `optional` so unset means the vehicle's own limits apply.
+  optional float climb_rate_max_mps = 63;
+  optional float descent_rate_max_mps = 64;
 
   // Dimensional limits for the leg (e.g. bridge clearances, lock dimensions).
   // `optional` so unset means "no limit specified".
@@ -782,6 +803,14 @@ message HazardZone {
     CircleGeometry circle = 13;
     foxglove.GeoJSON polygon_geojson = 14;
   }
+
+  // Vertical extent: the zone is the prism between `floor` and `ceiling`.
+  // Unset `floor` means from the surface (or ground) up; unset `ceiling` means
+  // without upper limit. Both unset is the whole column, which is what every
+  // two-dimensional zone has always meant, so a surface consumer may ignore
+  // both. An aircraft above the ceiling or below the floor is clear of it.
+  Altitude floor = 15;
+  Altitude ceiling = 16;
 
   // Validity window for the hazard.
   google.protobuf.Timestamp valid_from = 20;

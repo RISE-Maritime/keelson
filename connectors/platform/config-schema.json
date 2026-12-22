@@ -6,9 +6,13 @@
   "properties": {
     "platform_type": {
       "type": "string",
-      "enum": ["vessel", "sensor_station", "operator_station"],
+      "enum": ["vessel", "sensor_station", "operator_station", "aircraft"],
       "default": "vessel",
-      "description": "Type of platform. `vessel` is a craft whose sensors are mounted on a hull. `sensor_station` is a fixed or pier-mounted sensor installation (a mast, tower or quayside rig) whose sensors are surveyed against a site. `operator_station` is a place from which platforms are monitored or operated, such as a remote operations centre."
+      "description": "Type of platform. `vessel` is a craft whose sensors are mounted on a hull. `sensor_station` is a fixed or pier-mounted sensor installation (a mast, tower or quayside rig) whose sensors are surveyed against a site. `operator_station` is a place from which platforms are monitored or operated, such as a remote operations centre. `aircraft` is a craft that flies, such as a multirotor drone, whose positions and limits are three-dimensional; when a vessel carries it, `host_entity_id` names her."
+    },
+    "host_entity_id": {
+      "type": "string",
+      "description": "For an aircraft carried by another platform (a drone launched from and recovered to a USV's deck): the entity id of that host. Absent for a platform that is not carried."
     },
     "description": {
       "type": "string",
@@ -63,13 +67,18 @@
         "max_wave_height_m": { "type": "number", "minimum": 0 },
         "max_range_m": { "type": "number", "minimum": 0 },
         "endurance_hours": { "type": "number", "minimum": 0 },
+        "max_altitude_m": { "type": "number", "description": "The highest it may fly, in metres above `max_altitude_reference`. A planned or commanded height above it is held at it or refused." },
+        "max_altitude_reference": { "type": "string", "enum": ["msl", "above_takeoff", "above_ground"], "description": "The datum of `max_altitude_m` (keelson.VerticalReference). Required with it: a bare height is not a height." },
+        "max_climb_rate_mps": { "type": "number", "minimum": 0, "description": "Fastest climb, metres per second." },
+        "max_descent_rate_mps": { "type": "number", "minimum": 0, "description": "Fastest descent, metres per second." },
         "min_ukc_static_m": {
           "type": "number",
           "minimum": 0,
           "description": "The static under-keel clearance she must keep, in metres: the company's UKC policy for this vessel. A route leg's `ukc_static_m` is the value planned for that leg."
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "dependentRequired": { "max_altitude_m": ["max_altitude_reference"] }
     },
     "propulsion": {
       "type": "array",

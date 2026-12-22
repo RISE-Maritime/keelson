@@ -5,6 +5,7 @@ package keelson;
 import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 import "Coordinate.proto";
+import "Altitude.proto";
 
 // Mission domain types: a pre-loaded sequence of go-to-and-do steps a
 // vehicle executes autonomously (AUTO mode in MAVLink terms).
@@ -59,6 +60,9 @@ message Mission {
 message MissionWaypoint {
   Coordinate position = 1;
   double altitude_m = 2;
+  // The datum of `altitude_m`. UNSPECIFIED keeps the connector's own
+  // reading, which is what every sender meant before this field existed.
+  VerticalReference altitude_reference = 5;
   double acceptance_radius_m = 3;
   // Hold at the waypoint for this many seconds before advancing.
   // 0 = pass straight through.
@@ -70,6 +74,8 @@ message Loiter {
   Coordinate position = 1;
   double altitude_m = 2;
   double radius_m = 3;
+  // The datum of `altitude_m`, as on MissionWaypoint.
+  VerticalReference altitude_reference = 7;
 
   oneof termination {
     google.protobuf.Empty unlimited = 4;  // loiter forever
@@ -95,6 +101,8 @@ message ChangeSpeed {
 message SetHome {
   Coordinate position = 1;
   double altitude_m = 2;
+  // The datum of `altitude_m`, as on MissionWaypoint.
+  VerticalReference altitude_reference = 3;
 }
 
 // The mission step the autopilot is currently executing, resolved and

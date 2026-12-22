@@ -1,0 +1,85 @@
+syntax = "proto3";
+
+package keelson.interfaces.vehicle_flight;
+
+import "google/protobuf/timestamp.proto";
+import "Coordinate.proto";
+import "Altitude.proto";
+import "VehicleCommon.proto";
+
+// The phases of flight an aircraft has and a vessel does not: leaving the
+// ground or deck, coming down, coming home, and stopping in the air. Going
+// somewhere stays on vehicle_navigation/v1 (set_navigation_target, with its
+// `altitude`) and flying a plan on vehicle_mission/v1, as for any vehicle.
+//
+// A vehicle that cannot fly serves no part of this interface. Each response
+// carries the CommandResult and the autopilot's raw code, as the other
+// Vehicle* interfaces do.
+
+// Leave the ground or deck and climb to `altitude`, straight up over where
+// the vehicle is, then hold there. ArduPilot: GUIDED plus
+// MAV_CMD_NAV_TAKEOFF. A vehicle already airborne replies
+// COMMAND_RESULT_TEMPORARILY_REJECTED.
+message TakeoffRequest {
+  google.protobuf.Timestamp timestamp = 1;
+  // The height to climb to, with its datum. Required: a take-off with no
+  // height is refused, never given a default the operator did not choose.
+  keelson.Altitude altitude = 2;
+}
+
+message TakeoffResponse {
+  keelson.interfaces.common.CommandResult result = 1;
+  int32 raw_autopilot_result = 2;
+  string detail = 3;
+}
+
+// Come down and land. With `position`, fly there first at the present
+// height and land on it; without, land straight below. ArduPilot: LAND
+// mode, or MAV_CMD_NAV_LAND at a position.
+message LandRequest {
+  google.protobuf.Timestamp timestamp = 1;
+  optional keelson.Coordinate position = 2;
+}
+
+message LandResponse {
+  keelson.interfaces.common.CommandResult result = 1;
+  int32 raw_autopilot_result = 2;
+  string detail = 3;
+}
+
+// Fly back to the vehicle's home and land there when `land` is set, else
+// hold over it. Home is where it was launched unless something moved it
+// since (vehicle_mission/v1's SetHome): for an aircraft launched from a
+// moving host, keeping home on the host is the job of whoever knows where
+// she is, and until then home is the water she left. A vehicle that cannot
+// do what `land` asks replies COMMAND_RESULT_UNSUPPORTED with a `detail`.
+// ArduPilot: RTL, whose landing is decided by RTL_ALT_FINAL.
+message ReturnToLaunchRequest {
+  google.protobuf.Timestamp timestamp = 1;
+  bool land = 2;
+}
+
+message ReturnToLaunchResponse {
+  keelson.interfaces.common.CommandResult result = 1;
+  int32 raw_autopilot_result = 2;
+  string detail = 3;
+}
+
+// Stop where it is and keep that position and height (a multirotor
+// hovers; a fixed-wing circles it). ArduPilot: BRAKE, then LOITER.
+message HoldRequest {
+  google.protobuf.Timestamp timestamp = 1;
+}
+
+message HoldResponse {
+  keelson.interfaces.common.CommandResult result = 1;
+  int32 raw_autopilot_result = 2;
+  string detail = 3;
+}
+
+service VehicleFlight {
+  rpc takeoff(TakeoffRequest) returns (TakeoffResponse);
+  rpc land(LandRequest) returns (LandResponse);
+  rpc return_to_launch(ReturnToLaunchRequest) returns (ReturnToLaunchResponse);
+  rpc hold(HoldRequest) returns (HoldResponse);
+}
