@@ -22,6 +22,7 @@ configurable/v1:              keelson.interfaces.configurable.Configurable
 control_ownership/v1:         keelson.interfaces.control_ownership.ControlOwnership
 container_control/v1:         keelson.interfaces.container_control.ContainerControl
 emergency_stop/v1:            keelson.interfaces.emergency_stop.EmergencyStop
+file_transfer/v1:             keelson.interfaces.file_transfer.FileTransfer
 mavlink_command/v1:           keelson.interfaces.mavlink_command.MavlinkCommand
 network_ping_pong/v1:         keelson.interfaces.network_ping_pong.NetworkPingPong
 replay_control/v1:            keelson.interfaces.replay_control.ReplayControl
