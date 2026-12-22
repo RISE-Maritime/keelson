@@ -477,6 +477,19 @@ lever_position_pct:                     keelson.TimestampedFloat
 altitude_above_msl_m:                   keelson.TimestampedFloat
 climb_rate_mps:                         keelson.TimestampedFloat
 
+### Underwater vehicle depth ###
+# An ROV's, an AUV's, a glider's or a submarine's own depth, and its height
+# above the seabed under it. Neither is an echo sounder's `depth_below_*`, which
+# is the water's depth under a hull: these say where the vehicle is in it.
+# vehicle_depth_m is positive down from the sea surface, from a pressure
+# sensor, as every underwater vehicle reports it; a negative
+# `altitude_above_msl_m` says the same but references mean sea level, which a
+# pressure sensor does not know. altitude_above_seabed_m is a DVL's or an
+# altimeter's range to the bottom, the figure terrain following and a safe
+# floor are held by.
+vehicle_depth_m:                        keelson.TimestampedFloat
+altitude_above_seabed_m:                keelson.TimestampedFloat
+
 ### Replay ###
 replay_status:                          keelson.ReplayStatus
 # replay_status is replay_control/v1's broadcast half; protocols/replay.yaml
