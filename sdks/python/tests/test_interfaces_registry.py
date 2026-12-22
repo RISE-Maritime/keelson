@@ -237,6 +237,28 @@ def test_track_offset_reverse_and_speed_plan_factor_roundtrip():
     assert order.fields_by_name["speed_plan_factor"].has_presence
 
 
+def test_guidance_order_turn_roundtrip():
+    """GuidanceOrder.turn: how she turns onto a course or heading -- a radius or a rate, at most one."""
+    from keelson.payloads.NavigationState_pb2 import GuidanceOrder
+
+    desc = GuidanceOrder.DESCRIPTOR
+    turn = desc.oneofs_by_name["turn"]
+    assert [f.name for f in turn.fields] == ["turn_radius_m", "rate_of_turn_degps"]
+    assert desc.fields_by_name["turn_radius_m"].number == 10
+    assert desc.fields_by_name["rate_of_turn_degps"].number == 11
+    order = GuidanceOrder(course_over_ground_deg=95.0, turn_radius_m=200.0)
+    decoded = GuidanceOrder.FromString(order.SerializeToString())
+    assert decoded.WhichOneof("order") == "course_over_ground_deg"
+    assert decoded.WhichOneof("turn") == "turn_radius_m"
+    assert decoded.turn_radius_m == 200.0
+    # At most one: setting the rate replaces the radius.
+    decoded.rate_of_turn_degps = 1.5
+    assert decoded.WhichOneof("turn") == "rate_of_turn_degps"
+    assert not decoded.HasField("turn_radius_m")
+    # Absent: the responder's own way, and presence says so.
+    assert GuidanceOrder(heading_deg=10.0).WhichOneof("turn") is None
+
+
 @pytest.mark.unit
 def test_descriptor_set_bytes_cover_domain_imports():
     from google.protobuf.descriptor_pb2 import FileDescriptorSet
