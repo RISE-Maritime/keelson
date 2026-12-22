@@ -18,6 +18,7 @@ interfaces:
   alarm_ack/v1:                         {since: 0.6.0, issue: 297}
   control_ownership/v1:                 {since: 0.6.0, issue: 485}
   emergency_stop/v1:                    {since: 0.6.0, issue: 485}
+  file_transfer/v1:                     {since: 0.6.0, issue: 498}
   route_planner/v1:                     {since: 0.6.0, issue: 187}
 
 # A single procedure of an interface that is not itself provisional:
