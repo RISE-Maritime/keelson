@@ -348,6 +348,7 @@ class TestRpcWiring:
             },
             "vehicle_geofence": {"upload_geofence", "enable_geofence"},
             "vehicle_control": {"set_control_mapping", "get_control_mapping"},
+            "vehicle_flight": {"takeoff", "land", "return_to_launch", "hold"},
         }
         actual = {
             interface: set(handlers)
