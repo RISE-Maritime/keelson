@@ -28,5 +28,6 @@ subjects:
   control_ownership:                    {since: 0.6.0, issue: 485}
   control_ownership_event:              {since: 0.6.0, issue: 485}
   emergency_stop_state:                 {since: 0.6.0, issue: 485}
+  opening_state:                        {since: 0.6.0, issue: 501}
   route_edit_request:                   {since: 0.6.0, issue: 293}
   route_signature:                      {since: 0.6.0, issue: 293}

@@ -1,0 +1,48 @@
+syntax = "proto3";
+package keelson;
+
+// The state of one of a vessel's openings — a door, a hatch or a ramp —
+// published by whoever operates it on `opening_state/{source_id}`, on every
+// change and periodically. source_id names the opening by kind and id, as
+// her configuration does, e.g. `ramp/bow` or `door/wtd-3`. Its static facts
+// (where it is, how long a ramp is) are configuration, not repeated here.
+//
+// What it has been ordered to do and where it actually is are separate
+// fields, so "ordered closed, still open" and "automatic, open because she is
+// alongside" are read rather than inferred. The time of each sample is the
+// Envelope's `enclosed_at`.
+message OpeningState {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_DOOR = 1;
+    KIND_HATCH = 2;
+    KIND_RAMP = 3;   // a vehicle ramp; OPEN means down, bridging to the shore
+  }
+  Kind kind = 1;
+
+  // What it has been ordered to do. An opening with an automatic mode (a
+  // ramp that lowers while she lies alongside) reads AUTO when nobody has
+  // ordered it, and again when its operator drops an order it can no longer
+  // keep (a ramp ordered open while she gets under way).
+  enum Order {
+    ORDER_UNSPECIFIED = 0;
+    ORDER_AUTO = 1;
+    ORDER_OPEN = 2;
+    ORDER_CLOSED = 3;
+  }
+  Order order = 2;
+
+  // Where it is. An enum, not a bool, so that an empty message never reads
+  // as "closed".
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    STATE_OPEN = 1;
+    STATE_CLOSED = 2;
+    STATE_MOVING = 3;
+  }
+  State state = 3;
+
+  // Optional: where it is operated from — the bridge, a local panel, a
+  // remote operations centre. Free text; empty when not known.
+  string control = 4;
+}
