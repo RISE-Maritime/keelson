@@ -245,6 +245,12 @@ battery_energy_consumed_wh:             keelson.TimestampedFloat
 battery_time_remaining_s:               keelson.TimestampedFloat
 battery_is_charging:                    keelson.TimestampedBool
 
+### Hull openings ###
+# A door, hatch or ramp, by kind and id in source_id: opening_state/ramp/bow.
+# Its order and its state are separate fields (payloads/OpeningState.proto);
+# its static facts are her configuration_json. Ordered over opening_control/v1.
+opening_state:                          keelson.OpeningState
+
 ### Analog inputs ###
 # Generic analog input measurements (e.g. from a DAQ such as LabJack). The
 # scaled, true value after any external voltage-divider compensation.
