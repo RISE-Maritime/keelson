@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+import "google/protobuf/timestamp.proto";
+import "foxglove/Point2.proto";
+
+package keelson;
+
+// One named hull outline, published beside the vessel's static dimensions.
+// The final source_id chunk is the configured name, such as waterline in
+// `.../pubsub/vessel_outline_m/geometry/waterline`.
+// To draw the ring, resolve the position fix to the vessel's Consistent
+// Common Reference Point (CCRP), rotate by heading, and translate to that
+// point. The body-frame geometry stays valid as the vessel moves.
+message VesselOutline {
+
+    // When the outline was stated
+    google.protobuf.Timestamp timestamp = 1;
+
+    // The ring in metres relative to the CCRP, with x forward and y to
+    // starboard. At least three distinct finite points. The ring is implicitly
+    // closed, so its first point is omitted at the end.
+    repeated foxglove.Point2 points = 2;
+}
