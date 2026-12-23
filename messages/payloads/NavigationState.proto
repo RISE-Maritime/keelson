@@ -177,8 +177,8 @@ message GuidanceOrder {
   optional double speed_knots = 5;
 
   // The planned speed times this, > 0 (1.1 = ten per cent above plan): for `track`, a trim on the
-  // legs' planned speeds rather than a fixed speed. At most one of speed_knots and
-  // speed_plan_factor; both absent is the plan's own speed.
+  // legs' planned speeds rather than a fixed speed. At most one of speed_knots,
+  // speed_plan_factor, engine_pct and shaft_rpm; all absent is the plan's own speed.
   optional double speed_plan_factor = 9;
 
   // How she turns onto a `course_over_ground_deg` or `heading_deg` order: on a circle of this radius, or at this rate
@@ -190,4 +190,16 @@ message GuidanceOrder {
     double turn_radius_m = 10;
     double rate_of_turn_degps = 11;
   }
+
+  // Keep an engine setting instead of a speed, as a bridge autopilot holds a course on the telegraph: the responder
+  // steers the order and leaves the engine at this setting, with no speed loop, and she makes whatever speed it gives
+  // her. For a seaway, where a loop chasing speed works the engine hard; a poor speed log; a fixed, economical power.
+  // Ahead only: astern is vehicle_navigation's PropulsionOrder, not a guidance order. The same names and units as
+  // PropulsionOrder, applied and ignored exactly where speed_knots is. At most one of speed_knots,
+  // speed_plan_factor, engine_pct and shaft_rpm, and restated in NavigationState.guidance_order as it was accepted.
+  //
+  // Throttle / engine load, percent, (0, 100].
+  optional double engine_pct = 12;
+  // Shaft speed, revolutions per minute, > 0.
+  optional double shaft_rpm = 13;
 }

@@ -259,6 +259,35 @@ def test_guidance_order_turn_roundtrip():
     assert GuidanceOrder(heading_deg=10.0).WhichOneof("turn") is None
 
 
+def test_guidance_order_engine_setting_roundtrip():
+    """GuidanceOrder.engine_pct / shaft_rpm: hold a course on an engine setting instead of a speed (keelson#509)."""
+    from keelson.payloads.NavigationState_pb2 import GuidanceOrder
+
+    desc = GuidanceOrder.DESCRIPTOR
+    assert desc.fields_by_name["engine_pct"].number == 12
+    assert desc.fields_by_name["shaft_rpm"].number == 13
+    # Plain optionals beside speed_knots and speed_plan_factor, never a oneof: the
+    # at-most-one rule is the responder's INVALID_ARGUMENT, as it already is for those two.
+    for name in ("engine_pct", "shaft_rpm"):
+        field = desc.fields_by_name[name]
+        assert field.has_presence
+        assert field.containing_oneof is None or field.containing_oneof.name.startswith(
+            "_"
+        )
+    order = GuidanceOrder(course_over_ground_deg=95.0, shaft_rpm=850.0)
+    decoded = GuidanceOrder.FromString(order.SerializeToString())
+    assert decoded.WhichOneof("order") == "course_over_ground_deg"
+    assert decoded.shaft_rpm == 850.0
+    # An engine setting names no speed: absence is readable, so a station can tell them apart.
+    assert not decoded.HasField("speed_knots")
+    assert not decoded.HasField("engine_pct")
+    load = GuidanceOrder.FromString(
+        GuidanceOrder(heading_deg=10.0, engine_pct=60.0).SerializeToString()
+    )
+    assert load.engine_pct == 60.0
+    assert not load.HasField("shaft_rpm")
+
+
 @pytest.mark.unit
 def test_descriptor_set_bytes_cover_domain_imports():
     from google.protobuf.descriptor_pb2 import FileDescriptorSet
