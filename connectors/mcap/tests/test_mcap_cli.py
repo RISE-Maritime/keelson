@@ -11,6 +11,7 @@ class TestMcapRecordCli:
         assert "keelson2mcap" in result.stdout
         assert "--output-folder" in result.stdout
         assert "--key" in result.stdout
+        assert "--exclude-key" in result.stdout
         assert "--warn-if-silent-s" in result.stdout
 
     def test_requires_key_argument(self, run_connector):
@@ -18,6 +19,24 @@ class TestMcapRecordCli:
         result = run_connector("mcap", "mcap-record", ["--output-folder", "/tmp"])
         assert result.returncode != 0
         assert "required" in result.stderr.lower() or "key" in result.stderr.lower()
+
+    def test_invalid_exclusion_fails_before_recording(self, run_connector, temp_dir):
+        result = run_connector(
+            "mcap",
+            "mcap-record",
+            [
+                "-k",
+                "rise/@v0/**",
+                "-x",
+                "invalid//key",
+                "--output-folder",
+                str(temp_dir),
+            ],
+        )
+        assert result.returncode == 2
+        assert "invalid Zenoh key expression" in result.stderr
+        assert "invalid//key" in result.stderr
+        assert not list(temp_dir.glob("*.mcap"))
 
     def test_requires_output_folder(self, run_connector):
         """Test that --output-folder is required."""

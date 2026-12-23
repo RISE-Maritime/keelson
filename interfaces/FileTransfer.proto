@@ -1,0 +1,109 @@
+syntax = "proto3";
+
+package keelson.interfaces.file_transfer;
+
+import "google/protobuf/timestamp.proto";
+
+// Fetching a file another entity holds, by path and in chunks (#498).
+//
+// The responder is whoever holds the files: a simulator's package library, a
+// recorder, a chart service. Its paths are its own namespace and it chooses
+// what it serves. This is not a remote filesystem: a responder refuses `..`,
+// absolute paths, and anything outside what it means to serve.
+//
+// WHY AN RPC AND NOT A PUBLISH. `raw` carries bytes anyone may publish on a
+// key, but nothing on it asks for one file and gets that file back. Publishing
+// every file on a key so a late joiner can read it would hold megabytes in
+// storage that nobody may ever ask for.
+//
+// WHY CHUNKS. A reply carries at most `max_bytes`, and a responder may send
+// fewer, so a 32 MB model is not one message. A client asks for the next
+// `offset` until `offset + len(data) == size_bytes`.
+//
+// WHY A DIGEST. `sha256` names the content. A client holding a cached copy
+// compares it after `stat_file` and fetches nothing. Passing it back as
+// `expect_sha256` on each chunk makes a responder refuse ("changed") when the
+// file was replaced between chunks, so a client never stitches two versions.
+//
+// READ-ONLY. v1 has no write. Writing a file is a domain action — saving a
+// vessel package, importing a model — and belongs to the interface that owns
+// that domain.
+//
+// Data whose licence keeps it off a shared bus (for example ENC-derived
+// charts) must not be served through this, as for any subject.
+//
+// Transport failures (no responder, malformed request) surface as
+// ErrorResponse on the RPC error channel as usual. A file the responder does
+// not have, or will not serve, is a successful call with `found` false and a
+// `reason`.
+
+message StatFileRequest {
+  // The file, in the responder's namespace.
+  string path = 1;
+}
+
+message StatFileResponse {
+  // False when the responder has no such file or will not serve it.
+  bool found = 1;
+
+  // Why not, when `found` is false: "not found", "refused", or the
+  // responder's own words. Empty otherwise.
+  string reason = 2;
+
+  // The whole file's length.
+  uint64 size_bytes = 3;
+
+  // The whole file's SHA-256, lowercase hex.
+  string sha256 = 4;
+
+  // Its IANA media type when the responder knows it, such as
+  // "model/gltf-binary". Empty when it does not.
+  string media_type = 5;
+
+  // When the file last changed, by the responder's clock. Unset when it does
+  // not know.
+  google.protobuf.Timestamp modified = 6;
+}
+
+message GetFileRequest {
+  // The file, in the responder's namespace.
+  string path = 1;
+
+  // Where this chunk starts. 0 for the first.
+  uint64 offset = 2;
+
+  // The most bytes this reply may carry. 0 leaves it to the responder.
+  uint32 max_bytes = 3;
+
+  // The digest the client is assembling, from `stat_file` or the first chunk.
+  // When set and the file no longer has it, the responder replies `found`
+  // false with reason "changed". Empty skips the check.
+  string expect_sha256 = 4;
+}
+
+message GetFileResponse {
+  // False when the responder has no such file, will not serve it, or it
+  // changed (see `expect_sha256`).
+  bool found = 1;
+
+  // Why not, when `found` is false. Empty otherwise.
+  string reason = 2;
+
+  // The whole file's length and SHA-256, on every chunk, so a client can start
+  // from `get_file` without a `stat_file` first.
+  uint64 size_bytes = 3;
+  string sha256 = 4;
+
+  // Where `data` starts. Echoes the request.
+  uint64 offset = 5;
+
+  // The bytes from `offset`. The file is complete when
+  // `offset + len(data) == size_bytes`. An offset at or past the end gives no
+  // data and `found` true.
+  bytes data = 6;
+}
+
+service FileTransfer {
+  rpc stat_file(StatFileRequest) returns (StatFileResponse);
+  rpc get_file(GetFileRequest) returns (GetFileResponse);
+}

@@ -1,0 +1,34 @@
+syntax = "proto3";
+
+package keelson;
+
+// What a height is measured from. The datum travels with the value: a bare
+// height is not a height (protocol-specification.md names the datum wherever
+// a height is given, cf. `water_level_above_chart_datum_m`).
+enum VerticalReference {
+  // Not stated. A receiver must not guess one. It exists so that a sender
+  // that predates this enum still decodes; a new sender always names a datum.
+  VERTICAL_REFERENCE_UNSPECIFIED = 0;
+  // Above mean sea level: the geoid the receiver's GNSS reports against
+  // (EGM96 / EGM2008). At sea it is, to within the tide, the height above
+  // the water.
+  VERTICAL_REFERENCE_MSL = 1;
+  // Above the point the vehicle took off from (MAVLink's "relative" frame).
+  // The datum is fixed at take-off: a host vessel that moves on afterwards
+  // does not move it.
+  VERTICAL_REFERENCE_ABOVE_TAKEOFF = 2;
+  // Above the ground or water surface directly beneath (AGL), which needs
+  // terrain data along the way.
+  VERTICAL_REFERENCE_ABOVE_GROUND = 3;
+}
+
+// A height and its datum. Metres, positive up.
+//
+// Used for planned and commanded heights: a route waypoint, a leg's
+// vertical corridor, a zone's floor and ceiling, a navigation target, a
+// take-off height. A measured height stays on its own subjects
+// (`altitude_above_msl_m`, `location_fix`), whose names state the datum.
+message Altitude {
+  double value_m = 1;
+  VerticalReference reference = 2;
+}
