@@ -686,6 +686,10 @@ connector understood the request and asked the autopilot" → typed response;
 | `VehicleMission` | `vehicle_mission/v1` | `set_current_waypoint` | `SetCurrentWaypointRequest` → `SetCurrentWaypointResponse` (adds `seq_actual`) |
 | `VehicleGeofence` | `vehicle_geofence/v1` | `upload_geofence` | `Geofence` → `GeofenceUploadResponse` |
 | `VehicleGeofence` | `vehicle_geofence/v1` | `enable_geofence` | `EnableGeofenceRequest` → `EnableGeofenceResponse` |
+| `VehicleFlight` | `vehicle_flight/v1` | `takeoff` | `TakeoffRequest` → `TakeoffResponse` (aircraft only) |
+| `VehicleFlight` | `vehicle_flight/v1` | `land` | `LandRequest` → `LandResponse` (aircraft only) |
+| `VehicleFlight` | `vehicle_flight/v1` | `return_to_launch` | `ReturnToLaunchRequest` → `ReturnToLaunchResponse` (aircraft only) |
+| `VehicleFlight` | `vehicle_flight/v1` | `hold` | `HoldRequest` → `HoldResponse` (aircraft only) |
 | `VehicleParam` | `vehicle_param/v1` | `get_param` | `ParamGetRequest` → `ParamValueResponse` |
 | `VehicleParam` | `vehicle_param/v1` | `set_param` | `ParamSetRequest` → `ParamValueResponse` |
 | `VehicleParam` | `vehicle_param/v1` | `list_params` | `google.protobuf.Empty` → `ParamListResponse` |
@@ -883,9 +887,44 @@ Sequence position is the index in `Mission.items` (no separate `seq` field).
   `param1 = vertex_count`. Same `result` / `raw_autopilot_result` semantics
   as `upload_mission`. ArduPilot may need `FENCE_TYPE != 0` set via
   `set_param` first.
+- **Heights.** ArduPilot has one fence floor and ceiling for the whole
+  vehicle, never one per zone. A `FenceZone` with a `floor` or `ceiling` is
+  refused with a `detail` that says so, rather than uploaded without them.
+  `Geofence.altitude_max` is the vehicle-wide ceiling: after the zones are
+  accepted, the connector converts it to a height above home and sets
+  `FENCE_ALT_MAX` and the altitude bit of `FENCE_TYPE`, reading both back. A
+  ceiling with no datum, or above ground, is refused before anything is sent.
 - **`enable_geofence`** — enables / disables fence enforcement. Maps onto
   `MAV_CMD_DO_FENCE_ENABLE`. The `FENCE_ACTION` parameter controls what the
   vehicle does on breach (HOLD, RTL, etc.) and is separate from this RPC.
+
+#### `VehicleFlight`
+
+Served only when the boot `HEARTBEAT`'s `MAV_TYPE` is an aircraft
+(fixed-wing, multirotor, helicopter or VTOL). A boat or rover is not offered
+take-off and land. See [`VehicleFlight.proto`](../../interfaces/VehicleFlight.proto).
+
+- **`takeoff`** — `GUIDED`, then `MAV_CMD_NAV_TAKEOFF` with the height
+  converted to above home (from one `GLOBAL_POSITION_INT` for an MSL height).
+  A missing height, a height that is not a climb, or a height above ground
+  is refused; a disarmed vehicle is refused by the autopilot's ack.
+- **`land`** — `LAND` (or `QLAND`), straight below. A `position` is
+  `UNSUPPORTED`: fly there with `set_navigation_target` first.
+- **`return_to_launch`** — `RTL` (or `QRTL`). Whether it lands is
+  `RTL_ALT_FINAL`'s (0 lands); when that disagrees with `land`, the reply is
+  `UNSUPPORTED` and says which way to fix it, and nothing is sent.
+- **`hold`** — `BRAKE`, else `LOITER` (or `QLOITER`).
+
+#### Heights and their datum
+
+A height crosses into MAVLink in the frame that measures it from the same
+datum: `VERTICAL_REFERENCE_MSL` → `MAV_FRAME_GLOBAL_INT`, `ABOVE_TAKEOFF` →
+`GLOBAL_RELATIVE_ALT_INT`, `ABOVE_GROUND` → `GLOBAL_TERRAIN_ALT_INT`. This
+applies to mission waypoints, loiters and `SetHome`, and to
+`set_navigation_target`'s `altitude`. An unspecified datum keeps the frame
+each path used before (relative to home; `SetHome` MSL). A downloaded item
+comes back with the datum of its frame. `NavigationTarget.altitude_msl_m` is
+now sent as MSL, as its name says; it used to be sent relative to home.
 
 #### `VehicleParam`
 
