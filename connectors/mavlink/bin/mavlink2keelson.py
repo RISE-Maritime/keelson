@@ -63,10 +63,16 @@ from keelson.payloads.Coordinate_pb2 import Coordinate
 from keelson.interfaces.ErrorResponse_pb2 import ErrorResponse
 from keelson.interfaces.VehicleCommon_pb2 import CommandResult
 from keelson.interfaces.VehicleNavigation_pb2 import (
+    CrashStopRequest,
+    CrashStopResponse,
     NavigationTarget,
     NavigationTargetResponse,
     SetCruiseSpeedRequest,
     SetCruiseSpeedResponse,
+    SetStationOrderRequest,
+    SetStationOrderResponse,
+    SetPropulsionOrderRequest,
+    SetPropulsionOrderResponse,
     SetSteeringOrderRequest,
     SetSteeringOrderResponse,
     SpeedFrame,
@@ -155,85 +161,6 @@ import skarv
 import skarv.middlewares
 import skarv.utilities
 from skarv.utilities.zenoh import mirror as skarv_mirror
-
-
-# ---------------------------------------------------------------------------
-# pymavlink monkey-patch
-#
-# pymavlink 2.4.49 (and master at time of writing) crashes in add_message
-# when a message type is first seen without an instance-field value, then
-# later arrives with one — the "simple case" branch stores the message
-# without initializing ._instances, so the next call dereferences None.
-# Real ArduPilot Rover hits this; SITL does not.
-#
-# The patch only needs to be installed before any MAVLink message parsing
-# happens (i.e. before the connector's main recv loop). Defining + applying
-# it here, after imports, keeps the imports E402-clean and still runs the
-# patch well before runtime.
-# ---------------------------------------------------------------------------
-
-
-def _pymavlink_add_message_is_broken() -> bool:
-    """Probe whether pymavlink's add_message crashes on the (no-instance,
-    then-instance) sequence. Returns True if it still has the bug we need
-    to patch around; False if pymavlink has fixed it upstream.
-    """
-
-    class _FakeMsg:
-        # Mimic enough of a pymavlink message instance for add_message to
-        # exercise both branches. _instance_field names the attribute
-        # add_message uses to switch between simple / instanced storage.
-        _instance_field = "compass_id"
-
-        def __init__(self, compass_id):
-            self.compass_id = compass_id
-
-        def get_type(self):
-            return "FAKE"
-
-    messages: dict = {}
-    try:
-        # Step 1: simple-case branch — instance field unset.
-        mavutil.add_message(messages, "FAKE", _FakeMsg(compass_id=None))
-        # Step 2: instanced branch — bug surfaces when reading _instances
-        # from the previously-stored message.
-        mavutil.add_message(messages, "FAKE", _FakeMsg(compass_id=1))
-    except (AttributeError, TypeError):
-        return True
-    return False
-
-
-def _patch_pymavlink_add_message() -> None:
-    import copy as _copy
-
-    def add_message(messages, mtype, msg):  # type: ignore[no-redef]
-        if (
-            msg._instance_field is None
-            or getattr(msg, msg._instance_field, None) is None
-        ):
-            prev = messages.get(mtype)
-            messages[mtype] = msg
-            messages[mtype]._instances = (
-                getattr(prev, "_instances", None) if prev is not None else None
-            )
-            return
-        instance_value = getattr(msg, msg._instance_field)
-        prev = messages.get(mtype)
-        prev_instances = getattr(prev, "_instances", None) if prev is not None else None
-        if prev_instances is None:
-            prev_instances = {}
-        prev_instances[instance_value] = msg
-        messages[mtype] = _copy.copy(msg)
-        messages[mtype]._instances = prev_instances
-        messages["%s[%s]" % (mtype, str(instance_value))] = _copy.copy(msg)
-
-    mavutil.add_message = add_message
-
-
-# Only apply the patch if the installed pymavlink actually still has the
-# bug — if upstream has been fixed, leave their implementation alone.
-if _pymavlink_add_message_is_broken():
-    _patch_pymavlink_add_message()
 
 
 # ---------------------------------------------------------------------------
@@ -2043,6 +1970,11 @@ def open_mavlink(url: str, source_system: int, source_component: int, baud: int)
     kwargs = {
         "source_system": source_system,
         "source_component": source_component,
+        # Pinned, not left to pymavlink: 2.4.50 changed the default from ardupilotmega to
+        # "all", which decodes ~50 more message types into hooks and subscribers that used
+        # to arrive as BAD_DATA. This connector's tables and set_message_interval's name
+        # lookup are ardupilotmega (mavlink_dialect above), so the connection must be too.
+        "dialect": "ardupilotmega",
     }
     if url.startswith("tlog:"):
         url = url.removeprefix("tlog:")
@@ -4194,6 +4126,23 @@ def _handle_set_cruise_speed(mav, args, op: RpcOp, target_component: int) -> Non
     )
 
 
+def _handle_set_propulsion_order(mav, args, op: RpcOp, target_component: int) -> None:
+    # Served because vehicle_navigation/v1 is advertised whole (serve_rpc's
+    # full-interface rule), but not mapped: nothing is sent to the autopilot
+    # until a MAVLink standing-speed mapping has been validated in SITL. In
+    # particular a speed is not forwarded as MAV_CMD_DO_CHANGE_SPEED, which is
+    # set_cruise_speed's leg speed and not a standing order.
+    req = SetPropulsionOrderRequest()
+    req.ParseFromString(op.request_bytes)
+    op.query.reply(
+        op.reply_key,
+        SetPropulsionOrderResponse(
+            result=CommandResult.COMMAND_RESULT_UNSUPPORTED,
+            detail="set_propulsion_order: no MAVLink standing speed mapping yet",
+        ).SerializeToString(),
+    )
+
+
 def _handle_set_steering_order(mav, args, op: RpcOp, target_component: int) -> None:
     req = SetSteeringOrderRequest()
     req.ParseFromString(op.request_bytes)
@@ -4286,6 +4235,21 @@ def _handle_set_steering_order(mav, args, op: RpcOp, target_component: int) -> N
         f"holding heading {heading:g}° {speed_note}, re-sent every "
         f"{STEERING_RESEND_S:g} s; SET_ATTITUDE_TARGET is not acknowledged, "
         "so confirm on heading_true_north_deg",
+    )
+
+
+def _handle_set_station_order(mav, args, op: RpcOp, target_component: int) -> None:
+    # Served because vehicle_navigation/v1 is advertised whole (serve_rpc's
+    # full-interface rule), but not mapped: nothing is sent to the autopilot
+    # until a MAVLink station-keeping mapping has been validated in SITL.
+    req = SetStationOrderRequest()
+    req.ParseFromString(op.request_bytes)
+    op.query.reply(
+        op.reply_key,
+        SetStationOrderResponse(
+            result=CommandResult.COMMAND_RESULT_UNSUPPORTED,
+            detail="set_station_order: no MAVLink station-keeping mapping yet",
+        ).SerializeToString(),
     )
 
 
@@ -4532,6 +4496,24 @@ def _handle_emergency_stop(mav, args, op: RpcOp, target_component: int) -> None:
         op.reply_key,
         EmergencyStopResponse(
             result=result, raw_autopilot_result=raw, detail=detail
+        ).SerializeToString(),
+    )
+
+
+def _handle_crash_stop(mav, args, op: RpcOp, target_component: int) -> None:
+    """MAVLink has no crash-stop manoeuvre (full astern until stopped; keelson
+    VehicleNavigation.crash_stop). Answer UNSUPPORTED rather than substitute:
+    a force-disarm is emergency_stop, and a neutral hold is set_mode, and
+    neither takes the way off her."""
+    CrashStopRequest().ParseFromString(op.request_bytes)
+    op.query.reply(
+        op.reply_key,
+        CrashStopResponse(
+            result=CommandResult.COMMAND_RESULT_UNSUPPORTED,
+            detail=(
+                "no MAVLink crash stop: use emergency_stop to cut propulsion, "
+                "or set_mode HOLD to go neutral"
+            ),
         ).SerializeToString(),
     )
 
@@ -4872,8 +4854,11 @@ _RPC_HANDLERS_BY_INTERFACE: dict[str, dict[str, Callable[..., None]]] = {
     },
     "vehicle_navigation": {
         "set_navigation_target": _handle_set_navigation_target,
+        "set_station_order": _handle_set_station_order,
+        "set_propulsion_order": _handle_set_propulsion_order,
         "set_cruise_speed": _handle_set_cruise_speed,
         "set_steering_order": _handle_set_steering_order,
+        "crash_stop": _handle_crash_stop,
     },
     "vehicle_lifecycle": {
         "arm": _handle_arm,

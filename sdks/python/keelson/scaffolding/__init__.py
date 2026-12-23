@@ -26,6 +26,14 @@ from .control_ownership import (
     check_exact_mapping,
     load_control_config,
 )
+from .discovery import (
+    Interface,
+    PlatformInfo,
+    Publication,
+    list_interfaces,
+    list_platforms,
+    list_publications,
+)
 from .emergency_stop import EmergencyStopLatch, LatchMismatch
 from .exceptions import suppress_exception
 from .liveliness import (
@@ -56,11 +64,26 @@ from .rpc import (
     serve_rpc,
 )
 from .signals import GracefulShutdown
+from .routes import (
+    DanglingRouteRef,
+    EditionConflict,
+    publish_edition_bump,
+    read_stored_edition,
+    resolve_route_ref,
+)
 
 __all__ = [
+    "Interface",
+    "PlatformInfo",
+    "Publication",
+    "list_interfaces",
+    "list_platforms",
+    "list_publications",
     "add_common_arguments",
     "check_queue_backpressure",
     "create_zenoh_config",
+    "DanglingRouteRef",
+    "EditionConflict",
     "declare_liveliness",
     "EmergencyStopLatch",
     "LatchMismatch",
@@ -81,9 +104,12 @@ __all__ = [
     "GracefulShutdown",
     "LivelinessMonitor",
     "PubsubSubjectLivelinessManager",
+    "publish_edition_bump",
     "make_configurable",
     "put",
+    "read_stored_edition",
     "reply_err",
+    "resolve_route_ref",
     "ReplyTracker",
     "RpcOp",
     "RpcServer",

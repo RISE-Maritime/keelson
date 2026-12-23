@@ -15,18 +15,30 @@
 # docs mark every entry; test_provisional.py checks them.
 
 interfaces:
+  # Out of order on purpose: #499's file_transfer/v1 takes the gap after
+  # emergency_stop/v1, and two PRs inserting there cannot both merge.
+  opening_control/v1:                   {since: 0.6.0, issue: 501}
   alarm_ack/v1:                         {since: 0.6.0, issue: 297}
   control_ownership/v1:                 {since: 0.6.0, issue: 485}
   emergency_stop/v1:                    {since: 0.6.0, issue: 485}
+  file_transfer/v1:                     {since: 0.6.0, issue: 498}
   route_planner/v1:                     {since: 0.6.0, issue: 187}
+  vhf_radio/v1:                         {since: 0.6.0, issue: 477}
 
 # A single procedure of an interface that is not itself provisional:
 # {interface}/{version}/{procedure}
 procedures: {}
 
 subjects:
+  altitude_above_seabed_m:              {since: 0.6.0, issue: 496}
+  # Out of order on purpose, beside its sibling: the end of this list is where
+  # every new subject lands, and two PRs appending there cannot both merge.
+  vehicle_depth_m:                      {since: 0.6.0, issue: 496}
   control_ownership:                    {since: 0.6.0, issue: 485}
   control_ownership_event:              {since: 0.6.0, issue: 485}
   emergency_stop_state:                 {since: 0.6.0, issue: 485}
+  opening_state:                        {since: 0.6.0, issue: 501}
   route_edit_request:                   {since: 0.6.0, issue: 293}
   route_signature:                      {since: 0.6.0, issue: 293}
+  vhf_event:                            {since: 0.6.0, issue: 477}
+  vhf_radio_state:                      {since: 0.6.0, issue: 477}
