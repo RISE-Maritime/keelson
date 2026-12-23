@@ -1,0 +1,74 @@
+syntax = "proto3";
+
+package keelson.interfaces.opening_control;
+
+import "google/protobuf/timestamp.proto";
+import "VehicleCommon.proto";
+
+// Ordering one of a vessel's openings — a door, a hatch or a vehicle ramp.
+//
+// Served on the vessel's own entity by whatever operates her openings. Each
+// opening is named by kind and id, as it is in the `opening_state` subject's
+// source_id and in her configuration_json: `ramp/bow`, `door/wtd-3`.
+//
+// WHO MAY ORDER. The procedure is gated by `control_ownership/v1` on a control
+// group of its own, `openings`, apart from her motion: a station may hold her
+// helm without holding her doors, and the reverse. A caller that does not hold
+// the group is refused as control_ownership/v1 refuses any gated call.
+//
+// WHAT AN ORDER DOES. An accepted order is the opening's new order, and
+// `opening_state` reports it in `order` from then on, with `state` following
+// as the opening moves. An operator that can no longer keep an order drops it
+// back to AUTO (a ramp ordered open while she gets under way rises again), and
+// `opening_state` shows that too; nothing else announces it.
+//
+// A refusal is a successful call with a `result` other than ACCEPTED and a
+// `refusal` saying why, so a station can tell its operator without guessing.
+// Transport failures (no responder, malformed request) surface as
+// ErrorResponse on the RPC error channel as usual.
+
+message SetOpeningOrderRequest {
+  // Client wall-clock at send, so the responder can log round-trip latency.
+  google.protobuf.Timestamp timestamp = 1;
+
+  // The opening, by kind and id: `ramp/bow`.
+  string opening_id = 2;
+
+  enum Order {
+    ORDER_UNSPECIFIED = 0;
+    ORDER_AUTO = 1;    // hand it back to its automatic mode, if it has one
+    ORDER_OPEN = 2;    // for a ramp, down
+    ORDER_CLOSED = 3;  // for a ramp, up
+  }
+  Order order = 3;
+
+  // Who is ordering — operator or station id, recorded by the responder so
+  // the order is attributable later.
+  string requested_by = 4;
+}
+
+message SetOpeningOrderResponse {
+  keelson.interfaces.common.CommandResult result = 1;
+
+  enum Refusal {
+    REFUSAL_NONE = 0;
+    // No opening of that kind and id.
+    REFUSAL_UNKNOWN_OPENING = 1;
+    // A ramp ordered open while she is not alongside: it would not reach
+    // the shore. TEMPORARILY_REJECTED; it may be ordered again alongside.
+    REFUSAL_NOT_ALONGSIDE = 2;
+    // An order this opening cannot take, such as AUTO for a door with no
+    // automatic mode. UNSUPPORTED.
+    REFUSAL_UNSUPPORTED_ORDER = 3;
+    // Something stands in it (a vehicle on a ramp ordered closed).
+    REFUSAL_OCCUPIED = 4;
+  }
+  Refusal refusal = 2;
+
+  // Human-readable detail, for the operator. Empty when accepted.
+  string detail = 3;
+}
+
+service OpeningControl {
+  rpc set_opening_order(SetOpeningOrderRequest) returns (SetOpeningOrderResponse);
+}
