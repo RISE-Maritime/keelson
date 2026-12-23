@@ -15,6 +15,9 @@
 # docs mark every entry; test_provisional.py checks them.
 
 interfaces:
+  # Out of order on purpose: #499's file_transfer/v1 takes the gap after
+  # emergency_stop/v1, and two PRs inserting there cannot both merge.
+  opening_control/v1:                   {since: 0.6.0, issue: 501}
   alarm_ack/v1:                         {since: 0.6.0, issue: 297}
   control_ownership/v1:                 {since: 0.6.0, issue: 485}
   emergency_stop/v1:                    {since: 0.6.0, issue: 485}

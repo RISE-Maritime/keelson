@@ -34,6 +34,8 @@ vehicle_control/v1:           keelson.interfaces.vehicle_control.VehicleControl
 vehicle_geofence/v1:          keelson.interfaces.vehicle_geofence.VehicleGeofence
 vehicle_lifecycle/v1:         keelson.interfaces.vehicle_lifecycle.VehicleLifecycle
 vehicle_mission/v1:           keelson.interfaces.vehicle_mission.VehicleMission
+# Out of order only so it merges clear of the other open PRs' insertions; sort once they land.
+opening_control/v1:           keelson.interfaces.opening_control.OpeningControl
 vehicle_navigation/v1:        keelson.interfaces.vehicle_navigation.VehicleNavigation
 vehicle_param/v1:             keelson.interfaces.vehicle_param.VehicleParam
 vehicle_simulator_control/v1: keelson.interfaces.vehicle_simulator_control.VehicleSimulatorControl
