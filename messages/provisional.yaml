@@ -25,6 +25,10 @@ interfaces:
 procedures: {}
 
 subjects:
+  altitude_above_seabed_m:              {since: 0.6.0, issue: 496}
+  # Out of order on purpose, beside its sibling: the end of this list is where
+  # every new subject lands, and two PRs appending there cannot both merge.
+  vehicle_depth_m:                      {since: 0.6.0, issue: 496}
   control_ownership:                    {since: 0.6.0, issue: 485}
   control_ownership_event:              {since: 0.6.0, issue: 485}
   emergency_stop_state:                 {since: 0.6.0, issue: 485}
