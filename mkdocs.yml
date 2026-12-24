@@ -15,6 +15,7 @@ nav:
  - QoS profiles: qos-profiles.md
  - Interfaces: interfaces.md
  - Protocols: protocols/
+ - Decisions: decisions/
  - Health Monitoring: health-monitoring.md
  - How to use: how-to-use.md
  - Zenoh router: zenoh-router.md
