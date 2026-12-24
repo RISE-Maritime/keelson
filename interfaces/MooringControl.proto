@@ -1,0 +1,80 @@
+syntax = "proto3";
+
+package keelson.interfaces.mooring_control;
+
+import "google/protobuf/timestamp.proto";
+import "VehicleCommon.proto";
+
+// Working a vessel's mooring lines: her winches' orders, and making a line
+// fast ashore. Served by whoever works her winches — her own mooring control
+// system, or a simulator's executor. What each line is doing, and its load,
+// is published on `mooring_line_state/{line_id}`.
+//
+// Gated like any other control group: whoever owns the vessel's `mooring`
+// group (control_ownership/v1) may order her lines.
+
+message SetWinchOrderRequest {
+  google.protobuf.Timestamp timestamp = 1;
+
+  // The line whose winch is ordered, as her configuration names it.
+  string line_id = 2;
+
+  enum Order {
+    ORDER_UNSPECIFIED = 0;
+    ORDER_HOLD = 1;     // on the brake
+    ORDER_HEAVE = 2;    // haul in: tighten
+    ORDER_PAY_OUT = 3;  // pay out: slacken
+    ORDER_LET_GO = 4;   // release it from what it is fast to
+  }
+  Order order = 3;
+
+  string requested_by = 4;
+}
+
+message SetWinchOrderResponse {
+  keelson.interfaces.common.CommandResult result = 1;
+
+  enum Refusal {
+    REFUSAL_NONE = 0;
+    REFUSAL_UNKNOWN_LINE = 1;
+    REFUSAL_NOT_FAST = 2;           // let go, parted or stowed: nothing to work
+    REFUSAL_UNSUPPORTED_ORDER = 3;
+  }
+  Refusal refusal = 2;
+
+  string detail = 3;
+}
+
+// Make a line fast ashore: the linesmen's part, ordered from on board. The
+// line goes out to the named bollard and is held on the brake.
+message MakeFastRequest {
+  google.protobuf.Timestamp timestamp = 1;
+
+  string line_id = 2;
+
+  // The bollard, as the berth names it.
+  string bollard_id = 3;
+
+  string requested_by = 4;
+}
+
+message MakeFastResponse {
+  keelson.interfaces.common.CommandResult result = 1;
+
+  enum Refusal {
+    REFUSAL_NONE = 0;
+    REFUSAL_UNKNOWN_LINE = 1;
+    REFUSAL_UNKNOWN_BOLLARD = 2;
+    REFUSAL_OUT_OF_REACH = 3;   // the bollard is further than the line is long
+    REFUSAL_PARTED = 4;
+    REFUSAL_ALREADY_FAST = 5;   // let it go first
+  }
+  Refusal refusal = 2;
+
+  string detail = 3;
+}
+
+service MooringControl {
+  rpc set_winch_order(SetWinchOrderRequest) returns (SetWinchOrderResponse);
+  rpc make_fast(MakeFastRequest) returns (MakeFastResponse);
+}
