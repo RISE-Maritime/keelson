@@ -1,0 +1,63 @@
+syntax = "proto3";
+package keelson;
+
+// The state of one of a vessel's mooring lines, published by whoever works its
+// winch on `mooring_line_state/{source_id}`, on every change and periodically.
+// source_id names the line as her configuration does, e.g. `head-1` or
+// `fwd-spring`. Where its fairlead and winch are is configuration, not
+// repeated here.
+//
+// What its winch has been ordered to do and what the line is doing are
+// separate fields, so "held on the brake, rendering" and "heaving, stalled
+// taut" are read rather than inferred. The time of each sample is the
+// Envelope's `enclosed_at`.
+message MooringLineState {
+  // The winch whose drum it is on.
+  string winch_id = 1;
+
+  // What it is made fast to ashore — a bollard by its id, as the berth names
+  // it. Empty when it is not fast: stowed, let go or parted.
+  string made_fast_to = 2;
+
+  // What its winch has been ordered to do.
+  enum Order {
+    ORDER_UNSPECIFIED = 0;
+    ORDER_HOLD = 1;      // on the brake
+    ORDER_HEAVE = 2;     // hauling in: tightening
+    ORDER_PAY_OUT = 3;   // paying out: slackening
+    ORDER_LET_GO = 4;    // released from what it was fast to
+  }
+  Order order = 3;
+
+  // What the line is doing. An enum, not a bool, so that an empty message
+  // never reads as "slack".
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    STATE_STOWED = 1;     // on the drum, never made fast this time
+    STATE_SLACK = 2;      // fast, and carrying nothing
+    STATE_TAUT = 3;       // fast, and carrying load
+    STATE_RENDERING = 4;  // the brake (or a stalled drum) is paying out under load
+    STATE_RELEASED = 5;   // let go
+    STATE_PARTED = 6;     // broken: see parted_at_n
+  }
+  State state = 4;
+
+  // Its tension now, N. Zero when it is not fast.
+  double tension_n = 5;
+
+  // How much of it is out between drum and shore, unstretched, m.
+  double paid_out_m = 6;
+
+  // Its breaking load and its brake's holding load, N. Carried in each sample
+  // rather than only in configuration because a load monitor reads tension
+  // against them, and a brake is reset in service.
+  double mbl_n = 7;
+  double brake_holding_n = 8;
+
+  // Once it has parted, the tension it parted at, N; otherwise zero.
+  double parted_at_n = 9;
+
+  // Optional: where it is worked from — the bridge, a local winch panel, a
+  // remote operations centre. Free text; empty when not known.
+  string control = 10;
+}

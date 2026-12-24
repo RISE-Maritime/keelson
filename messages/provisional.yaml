@@ -26,6 +26,7 @@ procedures: {}
 
 subjects:
   control_ownership:                    {since: 0.6.0, issue: 485}
+  mooring_line_state:                   {since: 0.6.0, issue: 511}
   control_ownership_event:              {since: 0.6.0, issue: 485}
   emergency_stop_state:                 {since: 0.6.0, issue: 485}
   route_edit_request:                   {since: 0.6.0, issue: 293}
