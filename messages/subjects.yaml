@@ -295,6 +295,13 @@ depth_below_surface_m:                  keelson.TimestampedFloat
 # astronomical part alone would be claiming a decomposition nobody made.
 water_level_above_chart_datum_m:        keelson.TimestampedFloat
 
+### Mooring ###
+# One of her mooring lines, by id in source_id: mooring_line_state/head-1.
+# Its winch's order, what the line is doing and its tension are separate fields
+# (payloads/MooringLineState.proto); where its fairlead and winch are is her
+# configuration_json. Worked over mooring_control/v1.
+mooring_line_state:                     keelson.MooringLineState
+
 ### Wind ###
 true_wind_direction_deg:                keelson.TimestampedFloat
 true_wind_angle_deg:                    keelson.TimestampedFloat

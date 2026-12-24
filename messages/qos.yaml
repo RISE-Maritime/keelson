@@ -182,6 +182,7 @@ subjects:
   target_bcr_m: elevated
   target_bct_s: elevated
   weather_alert: elevated
+  mooring_line_state: elevated  # a line's load and a parting are safety state
   # Grounding avoidance, the same stance as the collision-avoidance metrics
   # above: under-keel clearance is acted on in the moment, and a shed sample
   # matters as much here as a shed CPA.
