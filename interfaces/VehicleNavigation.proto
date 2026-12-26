@@ -41,13 +41,32 @@ message Loiter {
   optional float return_speed_mps = 4;
 }
 
+// Keep station on a named point of another vessel, moving with her: a craft
+// held under her mother's hook until it catches her (#518, for #514's
+// launch_recovery_control/v1 RECOVER), and later a station kept in company.
+// The point is where the other vessel says it is, not in this order: a launch
+// and recovery system's hook (or a ramp's foot) is its outreach point from her
+// configuration, placed by her pose. Ended by another navigation order, or by
+// the point's owner taking her (a hook's capture). An entity or a point the
+// vehicle does not know is COMMAND_RESULT_DENIED, with the reason in detail;
+// a vehicle that cannot follow a moving point replies
+// COMMAND_RESULT_UNSUPPORTED and never approximates it by a fixed position.
+message Alongside {
+  // The other vessel, by her entity id.
+  string entity_id = 1;
+  // The point on her: a launch and recovery system's id, the source id of its
+  // launch_recovery_state (e.g. `davit-stbd`), for its hook or a ramp's foot.
+  string point_id = 2;
+}
+
 // How a vehicle is told to keep a position. The mode is the field, as in
-// SteeringOrder, so an order cannot name one mode and carry the other's
+// SteeringOrder, so an order cannot name one mode and carry another's
 // parameters.
 message StationOrder {
   oneof mode {
     DynamicPositioning dynamic_positioning = 1;
     Loiter loiter = 2;
+    Alongside alongside = 3;
   }
 }
 
@@ -63,9 +82,10 @@ message StationOrder {
 // An order with no mode set is an error rather than a no-op, as for
 // SetSteeringOrderRequest. So is a position outside WGS84 ranges, a heading
 // outside [0, 360), a radius that is not greater than zero, or a speed that
-// is not greater than zero: an ErrorResponse with code INVALID_ARGUMENT, not
-// a CommandResult. A vehicle that cannot keep station in the requested mode
-// replies COMMAND_RESULT_UNSUPPORTED rather than substituting the other.
+// is not greater than zero, or an alongside without an entity_id or a
+// point_id: an ErrorResponse with code INVALID_ARGUMENT, not a CommandResult.
+// A vehicle that cannot keep station in the requested mode replies
+// COMMAND_RESULT_UNSUPPORTED rather than substituting another.
 message SetStationOrderRequest {
   google.protobuf.Timestamp timestamp = 1;
   StationOrder order = 2;
