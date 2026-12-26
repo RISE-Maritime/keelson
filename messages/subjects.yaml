@@ -302,6 +302,14 @@ true_wind_speed_mps:                    keelson.TimestampedFloat
 apparent_wind_angle_deg:                keelson.TimestampedFloat
 apparent_wind_speed_mps:                keelson.TimestampedFloat
 
+### Launch and recovery ###
+# One of her launch and recovery systems (davit, A-frame, crane or stern ramp),
+# by id in source_id: launch_recovery_state/davit-port. Its phase, its order and
+# its hook load are separate fields (payloads/LaunchRecoveryState.proto); its
+# type, SWL and craft are her configuration_json. Worked over
+# launch_recovery_control/v1.
+launch_recovery_state:                  keelson.LaunchRecoveryState
+
 ### Cameras, point clouds, alarms and audio ###
 image_raw:                              foxglove.RawImage
 image_compressed:                       foxglove.CompressedImage

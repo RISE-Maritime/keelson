@@ -175,6 +175,7 @@ subjects:
   emergency_stop_state: elevated
   control_ownership: elevated
   control_ownership_event: elevated
+  launch_recovery_state: elevated  # a craft on a wire, perhaps with people in it, is safety state
   alarm: elevated
   # Safety-critical situational data: collision-avoidance metrics and alerts.
   target_cpa_m: elevated

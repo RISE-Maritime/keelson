@@ -29,4 +29,6 @@ subjects:
   control_ownership_event:              {since: 0.6.0, issue: 485}
   emergency_stop_state:                 {since: 0.6.0, issue: 485}
   route_edit_request:                   {since: 0.6.0, issue: 293}
+  # Out of order only so it merges clear of the PRs in flight; sort once they land.
+  launch_recovery_state:                {since: 0.6.0, issue: 514}
   route_signature:                      {since: 0.6.0, issue: 293}
