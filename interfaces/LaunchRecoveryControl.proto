@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package keelson.interfaces.launch_recovery_control;
+
+import "google/protobuf/timestamp.proto";
+import "VehicleCommon.proto";
+
+// Working a vessel's launch and recovery systems: a davit, an A-frame, a crane
+// or a stern ramp that puts a craft in the water and takes her back. Served by
+// whoever works the system — its own control system, or a simulator's
+// executor. Where each launch or recovery stands, and the load on its hook,
+// is published on `launch_recovery_state/{system_id}`.
+//
+// Gated like any other control group: whoever owns the vessel's `lars` group
+// (control_ownership/v1) may order her launch and recovery systems.
+
+message SetLaunchRecoveryOrderRequest {
+  google.protobuf.Timestamp timestamp = 1;
+
+  // The system ordered, as her configuration names it.
+  string system_id = 2;
+
+  // The same numbers as keelson.LaunchRecoveryState.Order.
+  enum Order {
+    ORDER_UNSPECIFIED = 0;
+    ORDER_LAUNCH = 1;   // from stowed: lower her and put her in the water, on the hook
+    ORDER_RELEASE = 2;  // afloat on the hook: let her go
+    ORDER_RECOVER = 3;  // she is free: get ready to receive her, hook (or ramp) down
+    ORDER_HOIST = 4;    // she is hooked on: bring her up
+    ORDER_STOW = 5;     // into her cradle and secured
+    ORDER_HOLD = 6;     // stop where it is
+  }
+  Order order = 3;
+
+  string requested_by = 4;
+}
+
+message SetLaunchRecoveryOrderResponse {
+  keelson.interfaces.common.CommandResult result = 1;
+
+  enum Refusal {
+    REFUSAL_NONE = 0;
+    REFUSAL_UNKNOWN_SYSTEM = 1;
+    REFUSAL_NOT_AFLOAT = 2;         // a release while she is not in the water on the hook
+    REFUSAL_NOTHING_HOOKED = 3;     // a hoist with nothing on the hook
+    REFUSAL_WRONG_PHASE = 4;        // any other order its phase does not allow; see detail
+    REFUSAL_UNSUPPORTED_ORDER = 5;  // e.g. a release on a stern ramp
+  }
+  Refusal refusal = 2;
+
+  // Why, in the executor's own words. A system that will not work in the
+  // weather says so here under REFUSAL_WRONG_PHASE or
+  // REFUSAL_UNSUPPORTED_ORDER; there is no separate sea-state refusal.
+  string detail = 3;
+}
+
+service LaunchRecoveryControl {
+  rpc set_launch_recovery_order(SetLaunchRecoveryOrderRequest) returns (SetLaunchRecoveryOrderResponse);
+}
