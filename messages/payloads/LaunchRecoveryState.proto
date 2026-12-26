@@ -1,0 +1,67 @@
+syntax = "proto3";
+package keelson;
+
+// The state of one of a vessel's launch and recovery systems (a davit, an
+// A-frame, a crane or a stern ramp), published by whoever works it on
+// `launch_recovery_state/{source_id}`, on every change and periodically.
+// source_id names the system as her configuration does, e.g. `davit-port` or
+// `a-frame`; one vessel may carry several. Its static facts (its type, safe
+// working load, outreach, cradle and the craft it carries) are configuration,
+// not repeated here.
+//
+// Where the launch or recovery stands and what it has been ordered to do are
+// separate fields, so "ordered to hoist, still afloat on the hook" is read
+// rather than inferred. The time of each sample is the Envelope's
+// `enclosed_at`.
+message LaunchRecoveryState {
+  // Where the launch or recovery stands, in the order a launch and then a
+  // recovery pass through them. An enum, not a bool, so that an empty message
+  // never reads as "stowed".
+  enum Phase {
+    PHASE_UNSPECIFIED = 0;
+    PHASE_STOWED = 1;         // the craft in her cradle, secured
+    PHASE_LOWERING = 2;       // on the wire, going down
+    PHASE_AFLOAT_HOOKED = 3;  // in the water, still on the hook
+    PHASE_RELEASED = 4;       // free of the hook, under her own way
+    PHASE_HOOKED = 5;         // back on the hook in the water, ready to hoist
+    PHASE_HOISTING = 6;       // on the wire, coming up
+    PHASE_AFLOAT = 7;         // a stern ramp's craft in the water: no wire
+    PHASE_FAULT = 8;          // stopped by a fault: see the system's alarms
+  }
+  Phase phase = 1;
+
+  // What it has been ordered to do: the same numbers as
+  // launch_recovery_control/v1's SetLaunchRecoveryOrderRequest.Order.
+  enum Order {
+    ORDER_UNSPECIFIED = 0;
+    ORDER_LAUNCH = 1;   // from stowed, put her in the water on the hook
+    ORDER_RELEASE = 2;  // let her go from the hook
+    ORDER_RECOVER = 3;  // ready to receive her: hook (or ramp) down
+    ORDER_HOIST = 4;    // bring her up on the hook
+    ORDER_STOW = 5;     // into her cradle and secured
+    ORDER_HOLD = 6;     // stop where it is
+  }
+  Order order = 2;
+
+  // How much wire is out, m. Zero for a stern ramp.
+  double wire_paid_out_m = 3;
+
+  // What is on the hook now, N.
+  double hook_load_n = 4;
+
+  // Its safe working load, N. Carried in each sample rather than only in
+  // configuration because a load monitor reads the hook load against it.
+  double swl_n = 5;
+
+  // Optional: the angle of its boom, davit arm or A-frame from stowed, deg.
+  // Absent when it has none or does not report it; zero is a real angle.
+  optional double boom_angle_deg = 6;
+
+  // The craft it launches and recovers, by her own keelson entity (e.g.
+  // `sim-usv-6m`); empty when she has none or it is not known.
+  string daughter_entity = 7;
+
+  // Optional: where it is worked from — a local panel, the bridge, a remote
+  // operations centre. Free text; empty when not known.
+  string control = 8;
+}
