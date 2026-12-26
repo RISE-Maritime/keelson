@@ -60,13 +60,20 @@ from keelson.payloads.Primitives_pb2 import (
 from keelson.payloads.SensorStatus_pb2 import SensorStatus
 from keelson.payloads.VehicleState_pb2 import VehicleState
 from keelson.payloads.Coordinate_pb2 import Coordinate
+from keelson.payloads.Altitude_pb2 import Altitude, VerticalReference
 from keelson.interfaces.ErrorResponse_pb2 import ErrorResponse
 from keelson.interfaces.VehicleCommon_pb2 import CommandResult
 from keelson.interfaces.VehicleNavigation_pb2 import (
+    CrashStopRequest,
+    CrashStopResponse,
     NavigationTarget,
     NavigationTargetResponse,
     SetCruiseSpeedRequest,
     SetCruiseSpeedResponse,
+    SetStationOrderRequest,
+    SetStationOrderResponse,
+    SetPropulsionOrderRequest,
+    SetPropulsionOrderResponse,
     SetSteeringOrderRequest,
     SetSteeringOrderResponse,
     SpeedFrame,
@@ -108,6 +115,16 @@ from keelson.interfaces.VehicleMission_pb2 import (
     MissionUploadResponse,
     SetCurrentWaypointRequest,
     SetCurrentWaypointResponse,
+)
+from keelson.interfaces.VehicleFlight_pb2 import (
+    HoldRequest,
+    HoldResponse,
+    LandRequest,
+    LandResponse,
+    ReturnToLaunchRequest,
+    ReturnToLaunchResponse,
+    TakeoffRequest,
+    TakeoffResponse,
 )
 from keelson.interfaces.VehicleGeofence_pb2 import (
     EnableGeofenceRequest,
@@ -155,85 +172,6 @@ import skarv
 import skarv.middlewares
 import skarv.utilities
 from skarv.utilities.zenoh import mirror as skarv_mirror
-
-
-# ---------------------------------------------------------------------------
-# pymavlink monkey-patch
-#
-# pymavlink 2.4.49 (and master at time of writing) crashes in add_message
-# when a message type is first seen without an instance-field value, then
-# later arrives with one — the "simple case" branch stores the message
-# without initializing ._instances, so the next call dereferences None.
-# Real ArduPilot Rover hits this; SITL does not.
-#
-# The patch only needs to be installed before any MAVLink message parsing
-# happens (i.e. before the connector's main recv loop). Defining + applying
-# it here, after imports, keeps the imports E402-clean and still runs the
-# patch well before runtime.
-# ---------------------------------------------------------------------------
-
-
-def _pymavlink_add_message_is_broken() -> bool:
-    """Probe whether pymavlink's add_message crashes on the (no-instance,
-    then-instance) sequence. Returns True if it still has the bug we need
-    to patch around; False if pymavlink has fixed it upstream.
-    """
-
-    class _FakeMsg:
-        # Mimic enough of a pymavlink message instance for add_message to
-        # exercise both branches. _instance_field names the attribute
-        # add_message uses to switch between simple / instanced storage.
-        _instance_field = "compass_id"
-
-        def __init__(self, compass_id):
-            self.compass_id = compass_id
-
-        def get_type(self):
-            return "FAKE"
-
-    messages: dict = {}
-    try:
-        # Step 1: simple-case branch — instance field unset.
-        mavutil.add_message(messages, "FAKE", _FakeMsg(compass_id=None))
-        # Step 2: instanced branch — bug surfaces when reading _instances
-        # from the previously-stored message.
-        mavutil.add_message(messages, "FAKE", _FakeMsg(compass_id=1))
-    except (AttributeError, TypeError):
-        return True
-    return False
-
-
-def _patch_pymavlink_add_message() -> None:
-    import copy as _copy
-
-    def add_message(messages, mtype, msg):  # type: ignore[no-redef]
-        if (
-            msg._instance_field is None
-            or getattr(msg, msg._instance_field, None) is None
-        ):
-            prev = messages.get(mtype)
-            messages[mtype] = msg
-            messages[mtype]._instances = (
-                getattr(prev, "_instances", None) if prev is not None else None
-            )
-            return
-        instance_value = getattr(msg, msg._instance_field)
-        prev = messages.get(mtype)
-        prev_instances = getattr(prev, "_instances", None) if prev is not None else None
-        if prev_instances is None:
-            prev_instances = {}
-        prev_instances[instance_value] = msg
-        messages[mtype] = _copy.copy(msg)
-        messages[mtype]._instances = prev_instances
-        messages["%s[%s]" % (mtype, str(instance_value))] = _copy.copy(msg)
-
-    mavutil.add_message = add_message
-
-
-# Only apply the patch if the installed pymavlink actually still has the
-# bug — if upstream has been fixed, leave their implementation alone.
-if _pymavlink_add_message_is_broken():
-    _patch_pymavlink_add_message()
 
 
 # ---------------------------------------------------------------------------
@@ -2043,6 +1981,11 @@ def open_mavlink(url: str, source_system: int, source_component: int, baud: int)
     kwargs = {
         "source_system": source_system,
         "source_component": source_component,
+        # Pinned, not left to pymavlink: 2.4.50 changed the default from ardupilotmega to
+        # "all", which decodes ~50 more message types into hooks and subscribers that used
+        # to arrive as BAD_DATA. This connector's tables and set_message_interval's name
+        # lookup are ardupilotmega (mavlink_dialect above), so the connection must be too.
+        "dialect": "ardupilotmega",
     }
     if url.startswith("tlog:"):
         url = url.removeprefix("tlog:")
@@ -3102,6 +3045,12 @@ def _setup_rpc_queryables(
     declared queryables across all interfaces for shutdown teardown."""
     queryables: list = []
     for interface, handlers in _RPC_HANDLERS_BY_INTERFACE.items():
+        if (
+            interface == "vehicle_flight"
+            and getattr(args, "_vehicle_type", None) not in _AIRCRAFT_TYPES
+        ):
+            # Only an aircraft is offered take-off and land.
+            continue
         server = serve_rpc(
             session,
             base_path=args.realm,
@@ -3399,6 +3348,51 @@ def _wire_item(
     }
 
 
+# keelson.VerticalReference -> the MAVLink global frame that measures a height
+# from the same datum. UNSPECIFIED keeps whatever frame the caller used before
+# the datum could be named, so an old sender's mission flies as it always did.
+_FRAME_FOR_REFERENCE = {
+    VerticalReference.VERTICAL_REFERENCE_MSL: mavlink_dialect.MAV_FRAME_GLOBAL_INT,
+    VerticalReference.VERTICAL_REFERENCE_ABOVE_TAKEOFF: (
+        mavlink_dialect.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
+    ),
+    VerticalReference.VERTICAL_REFERENCE_ABOVE_GROUND: (
+        mavlink_dialect.MAV_FRAME_GLOBAL_TERRAIN_ALT_INT
+    ),
+}
+
+# Both spellings of each frame (the float and the _INT variant) a downloaded
+# item may carry, back to the datum it measures from.
+_REFERENCE_FOR_FRAME = {
+    mavlink_dialect.MAV_FRAME_GLOBAL: VerticalReference.VERTICAL_REFERENCE_MSL,
+    mavlink_dialect.MAV_FRAME_GLOBAL_INT: VerticalReference.VERTICAL_REFERENCE_MSL,
+    mavlink_dialect.MAV_FRAME_GLOBAL_RELATIVE_ALT: (
+        VerticalReference.VERTICAL_REFERENCE_ABOVE_TAKEOFF
+    ),
+    mavlink_dialect.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT: (
+        VerticalReference.VERTICAL_REFERENCE_ABOVE_TAKEOFF
+    ),
+    mavlink_dialect.MAV_FRAME_GLOBAL_TERRAIN_ALT: (
+        VerticalReference.VERTICAL_REFERENCE_ABOVE_GROUND
+    ),
+    mavlink_dialect.MAV_FRAME_GLOBAL_TERRAIN_ALT_INT: (
+        VerticalReference.VERTICAL_REFERENCE_ABOVE_GROUND
+    ),
+}
+
+
+def _global_frame(reference: int, unspecified_frame: int) -> int:
+    """The MAVLink frame for a height given against ``reference``."""
+    return _FRAME_FOR_REFERENCE.get(reference, unspecified_frame)
+
+
+def _reference_of_frame(frame: int) -> int:
+    """The datum a downloaded item's frame measures its height from."""
+    return _REFERENCE_FOR_FRAME.get(
+        frame, VerticalReference.VERTICAL_REFERENCE_UNSPECIFIED
+    )
+
+
 def _mission_to_wire(mission: Mission) -> list[dict]:
     """Translate a Keelson Mission into MAVLink MISSION_ITEM_INT dicts.
     Sequence numbers are synthesised from the list index."""
@@ -3412,7 +3406,10 @@ def _missionitem_to_wire(seq: int, item: MissionItem) -> dict:
         return _wire_item(
             seq,
             autocontinue=item.autocontinue,
-            frame=mavlink_dialect.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+            frame=_global_frame(
+                w.altitude_reference,
+                mavlink_dialect.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+            ),
             command=mavlink_dialect.MAV_CMD_NAV_WAYPOINT,
             param1=w.hold_time_s,
             param2=w.acceptance_radius_m,
@@ -3452,7 +3449,7 @@ def _missionitem_to_wire(seq: int, item: MissionItem) -> dict:
         return _wire_item(
             seq,
             autocontinue=item.autocontinue,
-            frame=mavlink_dialect.MAV_FRAME_GLOBAL,
+            frame=_global_frame(s.altitude_reference, mavlink_dialect.MAV_FRAME_GLOBAL),
             command=mavlink_dialect.MAV_CMD_DO_SET_HOME,
             position=s.position,
             altitude_m=s.altitude_m,
@@ -3475,7 +3472,9 @@ def _loiter_to_wire(seq: int, autocontinue: bool, lo: Loiter) -> dict:
     return _wire_item(
         seq,
         autocontinue=autocontinue,
-        frame=mavlink_dialect.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+        frame=_global_frame(
+            lo.altitude_reference, mavlink_dialect.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
+        ),
         command=cmd,
         param1=p1,
         param3=lo.radius_m,
@@ -3498,6 +3497,7 @@ def _wire_to_missionitem(w: dict) -> MissionItem:
     cmd = w["command"]
     pos = Coordinate(latitude_deg=w["x"] / 1e7, longitude_deg=w["y"] / 1e7)
     alt = float(w["z"])
+    ref = _reference_of_frame(int(w.get("frame", -1)))
     autocontinue = bool(w["autocontinue"])
 
     if cmd == mavlink_dialect.MAV_CMD_NAV_WAYPOINT:
@@ -3506,6 +3506,7 @@ def _wire_to_missionitem(w: dict) -> MissionItem:
             waypoint=MissionWaypoint(
                 position=pos,
                 altitude_m=alt,
+                altitude_reference=ref,
                 hold_time_s=float(w["param1"]),
                 acceptance_radius_m=float(w["param2"]),
             ),
@@ -3516,6 +3517,7 @@ def _wire_to_missionitem(w: dict) -> MissionItem:
             loiter=Loiter(
                 position=pos,
                 altitude_m=alt,
+                altitude_reference=ref,
                 radius_m=float(w["param3"]),
                 unlimited=Empty(),
             ),
@@ -3526,6 +3528,7 @@ def _wire_to_missionitem(w: dict) -> MissionItem:
             loiter=Loiter(
                 position=pos,
                 altitude_m=alt,
+                altitude_reference=ref,
                 radius_m=float(w["param3"]),
                 turns=int(w["param1"]),
             ),
@@ -3536,6 +3539,7 @@ def _wire_to_missionitem(w: dict) -> MissionItem:
             loiter=Loiter(
                 position=pos,
                 altitude_m=alt,
+                altitude_reference=ref,
                 radius_m=float(w["param3"]),
                 duration_s=float(w["param1"]),
             ),
@@ -3555,7 +3559,7 @@ def _wire_to_missionitem(w: dict) -> MissionItem:
     if cmd == mavlink_dialect.MAV_CMD_DO_SET_HOME:
         return MissionItem(
             autocontinue=autocontinue,
-            set_home=SetHome(position=pos, altitude_m=alt),
+            set_home=SetHome(position=pos, altitude_m=alt, altitude_reference=ref),
         )
     raise ValueError(f"unsupported MAV_CMD {cmd} in downloaded mission")
 
@@ -3579,6 +3583,14 @@ def _geofence_to_wire(g: Geofence) -> list[dict]:
             )
         )
     for idx, zone in enumerate(g.zones):
+        if zone.HasField("floor") or zone.HasField("ceiling"):
+            # ArduPilot's fence has one vehicle-wide floor and ceiling
+            # (FENCE_ALT_MIN / FENCE_ALT_MAX), never one per zone. Refuse
+            # rather than drop the heights and enforce a different fence.
+            raise ValueError(
+                f"zone {idx}: this autopilot has no per-zone floor or ceiling; "
+                "give a vehicle-wide ceiling as Geofence.altitude_max"
+            )
         shape = zone.WhichOneof("shape")
         if shape == "polygon":
             verts = list(zone.polygon.vertices)
@@ -3782,14 +3794,29 @@ def _handle_set_navigation_target(mav, args, op: RpcOp, target_component: int) -
     if not req.HasField("yaw_deg"):
         type_mask |= 1 << 10  # also ignore yaw
     yaw_rad = math.radians(req.yaw_deg) if req.HasField("yaw_deg") else 0.0
-    alt = req.altitude_msl_m if req.HasField("altitude_msl_m") else 0.0
+    # The height and the frame that measures it from the same datum.
+    # `altitude` names its datum and wins; `altitude_msl_m` is MSL, as its
+    # name says (it used to be sent relative to home, which put a vehicle
+    # launched above sea level that much too high); with neither, a surface
+    # vehicle is sent 0 relative to home, as before.
+    if req.HasField("altitude"):
+        alt = req.altitude.value_m
+        frame = _global_frame(
+            req.altitude.reference, mavlink_dialect.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
+        )
+    elif req.HasField("altitude_msl_m"):
+        alt = req.altitude_msl_m
+        frame = mavlink_dialect.MAV_FRAME_GLOBAL_INT
+    else:
+        alt = 0.0
+        frame = mavlink_dialect.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
     target_lat_e7 = int(req.latitude * 1e7)
     target_lon_e7 = int(req.longitude * 1e7)
     mav.mav.set_position_target_global_int_send(
         0,  # time_boot_ms
         args.target_system,
         _autopilot_component(target_component),
-        mavlink_dialect.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+        frame,
         type_mask,
         target_lat_e7,
         target_lon_e7,
@@ -4194,6 +4221,23 @@ def _handle_set_cruise_speed(mav, args, op: RpcOp, target_component: int) -> Non
     )
 
 
+def _handle_set_propulsion_order(mav, args, op: RpcOp, target_component: int) -> None:
+    # Served because vehicle_navigation/v1 is advertised whole (serve_rpc's
+    # full-interface rule), but not mapped: nothing is sent to the autopilot
+    # until a MAVLink standing-speed mapping has been validated in SITL. In
+    # particular a speed is not forwarded as MAV_CMD_DO_CHANGE_SPEED, which is
+    # set_cruise_speed's leg speed and not a standing order.
+    req = SetPropulsionOrderRequest()
+    req.ParseFromString(op.request_bytes)
+    op.query.reply(
+        op.reply_key,
+        SetPropulsionOrderResponse(
+            result=CommandResult.COMMAND_RESULT_UNSUPPORTED,
+            detail="set_propulsion_order: no MAVLink standing speed mapping yet",
+        ).SerializeToString(),
+    )
+
+
 def _handle_set_steering_order(mav, args, op: RpcOp, target_component: int) -> None:
     req = SetSteeringOrderRequest()
     req.ParseFromString(op.request_bytes)
@@ -4286,6 +4330,21 @@ def _handle_set_steering_order(mav, args, op: RpcOp, target_component: int) -> N
         f"holding heading {heading:g}° {speed_note}, re-sent every "
         f"{STEERING_RESEND_S:g} s; SET_ATTITUDE_TARGET is not acknowledged, "
         "so confirm on heading_true_north_deg",
+    )
+
+
+def _handle_set_station_order(mav, args, op: RpcOp, target_component: int) -> None:
+    # Served because vehicle_navigation/v1 is advertised whole (serve_rpc's
+    # full-interface rule), but not mapped: nothing is sent to the autopilot
+    # until a MAVLink station-keeping mapping has been validated in SITL.
+    req = SetStationOrderRequest()
+    req.ParseFromString(op.request_bytes)
+    op.query.reply(
+        op.reply_key,
+        SetStationOrderResponse(
+            result=CommandResult.COMMAND_RESULT_UNSUPPORTED,
+            detail="set_station_order: no MAVLink station-keeping mapping yet",
+        ).SerializeToString(),
     )
 
 
@@ -4532,6 +4591,24 @@ def _handle_emergency_stop(mav, args, op: RpcOp, target_component: int) -> None:
         op.reply_key,
         EmergencyStopResponse(
             result=result, raw_autopilot_result=raw, detail=detail
+        ).SerializeToString(),
+    )
+
+
+def _handle_crash_stop(mav, args, op: RpcOp, target_component: int) -> None:
+    """MAVLink has no crash-stop manoeuvre (full astern until stopped; keelson
+    VehicleNavigation.crash_stop). Answer UNSUPPORTED rather than substitute:
+    a force-disarm is emergency_stop, and a neutral hold is set_mode, and
+    neither takes the way off her."""
+    CrashStopRequest().ParseFromString(op.request_bytes)
+    op.query.reply(
+        op.reply_key,
+        CrashStopResponse(
+            result=CommandResult.COMMAND_RESULT_UNSUPPORTED,
+            detail=(
+                "no MAVLink crash stop: use emergency_stop to cut propulsion, "
+                "or set_mode HOLD to go neutral"
+            ),
         ).SerializeToString(),
     )
 
@@ -4826,6 +4903,12 @@ def _handle_upload_geofence(mav, args, op: RpcOp, target_component: int) -> None
     except ValueError as exc:
         op.reply_err(f"upload_geofence: {exc}")
         return
+    ceiling_rel = None
+    if req.HasField("altitude_max"):
+        ceiling_rel, why = _height_above_home(mav, req.altitude_max)
+        if ceiling_rel is None:
+            op.reply_err(f"upload_geofence: altitude_max: {why}")
+            return
     accepted, raw_mission_result, error = _upload_mission_items(
         mav,
         args.target_system,
@@ -4833,6 +4916,21 @@ def _handle_upload_geofence(mav, args, op: RpcOp, target_component: int) -> None
         items,
         mission_type=1,
     )
+    if accepted and ceiling_rel is not None:
+        ceiling_error = _set_fence_ceiling(
+            mav, args.target_system, target_component, ceiling_rel
+        )
+        if ceiling_error:
+            op.query.reply(
+                op.reply_key,
+                GeofenceUploadResponse(
+                    result=CommandResult.COMMAND_RESULT_FAILED,
+                    raw_autopilot_result=raw_mission_result,
+                    detail=f"zones uploaded, but the ceiling was not set: "
+                    f"{ceiling_error}",
+                ).SerializeToString(),
+            )
+            return
     op.query.reply(
         op.reply_key,
         GeofenceUploadResponse(
@@ -4843,6 +4941,269 @@ def _handle_upload_geofence(mav, args, op: RpcOp, target_component: int) -> None
             ),
             raw_autopilot_result=raw_mission_result,
             detail=error,
+        ).SerializeToString(),
+    )
+
+
+# ---- VehicleFlight RPCs (aircraft only) ----------------------------------
+
+# MAV_TYPE values that fly. vehicle_flight/v1 is served only to these: a boat
+# or rover serving take-off and land would advertise controls it cannot honour.
+_AIRCRAFT_TYPES = frozenset(
+    getattr(mavlink_dialect, name)
+    for name in (
+        "MAV_TYPE_FIXED_WING",
+        "MAV_TYPE_QUADROTOR",
+        "MAV_TYPE_COAXIAL",
+        "MAV_TYPE_HELICOPTER",
+        "MAV_TYPE_HEXAROTOR",
+        "MAV_TYPE_OCTOROTOR",
+        "MAV_TYPE_TRICOPTER",
+        "MAV_TYPE_VTOL_TAILSITTER_DUOROTOR",
+        "MAV_TYPE_VTOL_TAILSITTER_QUADROTOR",
+        "MAV_TYPE_VTOL_TILTROTOR",
+        "MAV_TYPE_VTOL_FIXEDROTOR",
+        "MAV_TYPE_VTOL_TAILSITTER",
+        "MAV_TYPE_VTOL_TILTWING",
+        "MAV_TYPE_DODECAROTOR",
+        "MAV_TYPE_DECAROTOR",
+    )
+    if hasattr(mavlink_dialect, name)
+)
+
+
+def _home_altitude_msl(mav, timeout: float = 2.0) -> Optional[float]:
+    """Home's height above MSL, from one GLOBAL_POSITION_INT: its ``alt`` is
+    above MSL and its ``relative_alt`` above home, both in millimetres."""
+    deadline = time.monotonic() + timeout
+    with subscribe(mav, types=("GLOBAL_POSITION_INT",), name="home_alt") as sub:
+        try:
+            msg = sub.get(timeout=max(0.0, deadline - time.monotonic()))
+        except queue.Empty:
+            return None
+        return (msg.alt - msg.relative_alt) / 1000.0
+
+
+def _height_above_home(mav, altitude: Altitude) -> Tuple[Optional[float], str]:
+    """``altitude`` as a height above home, which is what ArduPilot's take-off
+    and fence ceiling take. Returns ``(metres, "")``, or ``(None, why)`` when
+    it cannot be given that way: never a guess at an unnamed datum."""
+    ref = altitude.reference
+    if ref == VerticalReference.VERTICAL_REFERENCE_ABOVE_TAKEOFF:
+        return altitude.value_m, ""
+    if ref == VerticalReference.VERTICAL_REFERENCE_MSL:
+        home = _home_altitude_msl(mav)
+        if home is None:
+            return None, "no GLOBAL_POSITION_INT within 2 s to find home above MSL"
+        return altitude.value_m - home, ""
+    if ref == VerticalReference.VERTICAL_REFERENCE_ABOVE_GROUND:
+        return None, (
+            "a height above ground cannot be given here; "
+            "give it above MSL or above take-off"
+        )
+    return None, "the datum is unspecified; name one (MSL or above take-off)"
+
+
+def _set_fence_ceiling(
+    mav, target_system: int, target_component: int, height_above_home_m: float
+) -> str:
+    """Set FENCE_ALT_MAX and switch on the altitude fence (FENCE_TYPE bit 0).
+    Returns "" when both writes are read back, else what failed."""
+    if height_above_home_m <= 0:
+        return f"the ceiling is {height_above_home_m:.1f} m above home, not above it"
+    have = _read_params_typed(
+        mav, target_system, target_component, ["FENCE_TYPE"], timeout=2.0
+    )
+    if "FENCE_TYPE" not in have:
+        return "FENCE_TYPE could not be read"
+    writes = (
+        ("FENCE_ALT_MAX", float(height_above_home_m)),
+        ("FENCE_TYPE", float(int(have["FENCE_TYPE"][0]) | 1)),
+    )
+    for name, value in writes:
+        mav.mav.param_set_send(
+            target_system,
+            target_component,
+            name.encode(),
+            value,
+            mavlink_dialect.MAV_PARAM_TYPE_REAL32,
+        )
+        got = _read_params_typed(
+            mav, target_system, target_component, [name], timeout=2.0
+        )
+        if name not in got or abs(got[name][0] - value) > 0.01:
+            return f"{name} = {value:g} was not confirmed"
+    return ""
+
+
+def _switch_mode(
+    mav, args, target_component: int, names: Tuple[str, ...], reason: str
+) -> Tuple[int, int, str, str]:
+    """Switch to the first of ``names`` this vehicle has, as set_mode does.
+    Returns ``(CommandResult, raw, detail, mode)``; UNSUPPORTED when it has
+    none of them."""
+    mode_map = mav.mode_mapping() or {}
+    mode = next((n for n in names if n in mode_map), "")
+    if not mode:
+        return (
+            CommandResult.COMMAND_RESULT_UNSUPPORTED,
+            0,
+            f"this vehicle has no {' / '.join(names)} mode",
+            "",
+        )
+    _end_steering_hold(args, reason)
+    cmd = mavlink_dialect.MAV_CMD_DO_SET_MODE
+    _send_command_long(
+        mav,
+        args.target_system,
+        target_component,
+        cmd,
+        float(mavlink_dialect.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED),
+        float(mode_map[mode]),
+        0.0,
+    )
+    result, raw, detail = _wait_command_ack(mav, cmd, timeout=2.0)
+    return result, raw, detail, mode
+
+
+def _handle_takeoff(mav, args, op: RpcOp, target_component: int) -> None:
+    req = TakeoffRequest()
+    req.ParseFromString(op.request_bytes)
+    if not req.HasField("altitude"):
+        op.reply_err("takeoff: altitude is required")
+        return
+    height, why = _height_above_home(mav, req.altitude)
+    if height is None:
+        op.reply_err(f"takeoff: {why}")
+        return
+    if height <= 0:
+        op.reply_err(f"takeoff: {height:.1f} m above home is not a climb")
+        return
+    result, raw, detail, _ = _switch_mode(
+        mav, args, target_component, ("GUIDED",), "takeoff"
+    )
+    if result != CommandResult.COMMAND_RESULT_ACCEPTED:
+        op.query.reply(
+            op.reply_key,
+            TakeoffResponse(
+                result=result,
+                raw_autopilot_result=raw,
+                detail=f"GUIDED: {detail}".strip(),
+            ).SerializeToString(),
+        )
+        return
+    # MAV_CMD_NAV_TAKEOFF: param7 is the height above home. A disarmed
+    # vehicle is refused by the autopilot, and its ack says so.
+    cmd = mavlink_dialect.MAV_CMD_NAV_TAKEOFF
+    _send_command_long(
+        mav,
+        args.target_system,
+        target_component,
+        cmd,
+        0.0,
+        0.0,
+        0.0,
+        math.nan,
+        0.0,
+        0.0,
+        float(height),
+    )
+    result, raw, detail = _wait_command_ack(mav, cmd, timeout=3.0)
+    op.query.reply(
+        op.reply_key,
+        TakeoffResponse(
+            result=result,
+            raw_autopilot_result=raw,
+            detail=detail or f"climbing to {height:.1f} m above home",
+        ).SerializeToString(),
+    )
+
+
+def _handle_land(mav, args, op: RpcOp, target_component: int) -> None:
+    req = LandRequest()
+    req.ParseFromString(op.request_bytes)
+    if req.HasField("position"):
+        # Landing on a position is two steps (fly there, then land) with
+        # no single ack between them; this connector lands straight below.
+        op.query.reply(
+            op.reply_key,
+            LandResponse(
+                result=CommandResult.COMMAND_RESULT_UNSUPPORTED,
+                detail="this connector lands straight below: fly to the "
+                "position with set_navigation_target first",
+            ).SerializeToString(),
+        )
+        return
+    result, raw, detail, mode = _switch_mode(
+        mav, args, target_component, ("LAND", "QLAND"), "land"
+    )
+    op.query.reply(
+        op.reply_key,
+        LandResponse(
+            result=result,
+            raw_autopilot_result=raw,
+            detail=detail or f"{mode}: landing straight below",
+        ).SerializeToString(),
+    )
+
+
+def _handle_return_to_launch(mav, args, op: RpcOp, target_component: int) -> None:
+    req = ReturnToLaunchRequest()
+    req.ParseFromString(op.request_bytes)
+    # Whether RTL lands is the autopilot's RTL_ALT_FINAL (0 = land, > 0 =
+    # hover that high over home), not the command's. Honour `land` only
+    # when it agrees, and say so when it does not.
+    have = _read_params_typed(
+        mav, args.target_system, target_component, ["RTL_ALT_FINAL"], timeout=2.0
+    )
+    if "RTL_ALT_FINAL" in have:
+        lands = have["RTL_ALT_FINAL"][0] <= 0.0
+        if lands != bool(req.land):
+            op.query.reply(
+                op.reply_key,
+                ReturnToLaunchResponse(
+                    result=CommandResult.COMMAND_RESULT_UNSUPPORTED,
+                    detail=(
+                        f"RTL_ALT_FINAL = {have['RTL_ALT_FINAL'][0]:g} makes RTL "
+                        + (
+                            "land at home, and this asked it to hover there: set "
+                            "RTL_ALT_FINAL above 0, or fly home with "
+                            "set_navigation_target"
+                            if lands
+                            else "hover over home, and this asked it to land: set "
+                            "RTL_ALT_FINAL to 0, or call land once it is over home"
+                        )
+                    ),
+                ).SerializeToString(),
+            )
+            return
+    result, raw, detail, mode = _switch_mode(
+        mav, args, target_component, ("RTL", "QRTL"), "return_to_launch"
+    )
+    op.query.reply(
+        op.reply_key,
+        ReturnToLaunchResponse(
+            result=result,
+            raw_autopilot_result=raw,
+            detail=detail or f"{mode}: returning to home",
+        ).SerializeToString(),
+    )
+
+
+def _handle_hold(mav, args, op: RpcOp, target_component: int) -> None:
+    req = HoldRequest()
+    req.ParseFromString(op.request_bytes)
+    # BRAKE stops a multirotor where it is and keeps it there; a plane
+    # has no BRAKE and circles in LOITER.
+    result, raw, detail, mode = _switch_mode(
+        mav, args, target_component, ("BRAKE", "LOITER", "QLOITER"), "hold"
+    )
+    op.query.reply(
+        op.reply_key,
+        HoldResponse(
+            result=result,
+            raw_autopilot_result=raw,
+            detail=detail or f"{mode}: holding where it is",
         ).SerializeToString(),
     )
 
@@ -4872,8 +5233,11 @@ _RPC_HANDLERS_BY_INTERFACE: dict[str, dict[str, Callable[..., None]]] = {
     },
     "vehicle_navigation": {
         "set_navigation_target": _handle_set_navigation_target,
+        "set_station_order": _handle_set_station_order,
+        "set_propulsion_order": _handle_set_propulsion_order,
         "set_cruise_speed": _handle_set_cruise_speed,
         "set_steering_order": _handle_set_steering_order,
+        "crash_stop": _handle_crash_stop,
     },
     "vehicle_lifecycle": {
         "arm": _handle_arm,
@@ -4889,6 +5253,12 @@ _RPC_HANDLERS_BY_INTERFACE: dict[str, dict[str, Callable[..., None]]] = {
     "vehicle_geofence": {
         "upload_geofence": _handle_upload_geofence,
         "enable_geofence": _handle_enable_geofence,
+    },
+    "vehicle_flight": {
+        "takeoff": _handle_takeoff,
+        "land": _handle_land,
+        "return_to_launch": _handle_return_to_launch,
+        "hold": _handle_hold,
     },
     "vehicle_control": {
         "set_control_mapping": _handle_set_control_mapping,
