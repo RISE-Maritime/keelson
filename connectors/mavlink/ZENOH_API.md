@@ -636,7 +636,8 @@ socket; RPC handlers cannot stall telemetry.
   fallback. The caller is responsible for putting the vehicle in an
   appropriate mode first.
 - **`set_station_order`** — keep a position by dynamic positioning (position
-  and heading) or loiter (drift within a radius) until replaced. **Not yet
+  and heading), loiter (drift within a radius) or alongside (on a point of
+  another vessel, such as her davit's hook) until replaced. **Not yet
   mapped:** always replies `UNSUPPORTED` and sends nothing to the autopilot —
   in particular no position target, which would keep no heading. Served only
   because `vehicle_navigation/v1` is advertised as a whole interface.

@@ -16,6 +16,7 @@ from pymavlink.dialects.v20 import ardupilotmega as mavlink_dialect
 from conftest import mavlink2keelson
 
 from keelson.interfaces.VehicleNavigation_pb2 import (  # set_station_order
+    Alongside,
     DynamicPositioning,
     Loiter,
     SetStationOrderRequest,
@@ -441,6 +442,9 @@ class TestSetStationOrder:
                 )
             ),
             StationOrder(loiter=Loiter(latitude=57.7, longitude=11.9, radius_m=50.0)),
+            StationOrder(
+                alongside=Alongside(entity_id="sim-coaster-mother", point_id="davit-stbd")
+            ),
         ],
     )
     def test_replies_unsupported_and_sends_nothing(self, order):
